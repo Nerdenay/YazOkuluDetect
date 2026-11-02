@@ -29,10 +29,11 @@ app = FastAPI(
     version="1.1.0"
 )
 
-# C# WPF Desktop istemcisi için güvenli CORS yapılandırması
+# C# WPF istemcisi tarayıcı değildir ve CORS gerektirmez; yalnızca yerel Swagger arayüzüne izin verilir.
+# Sunucuyu yalnızca 127.0.0.1 üzerinde çalıştırın (--host 127.0.0.1); API istemciden dosya yolu kabul eder.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://127.0.0.1:8000", "http://localhost:8000"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

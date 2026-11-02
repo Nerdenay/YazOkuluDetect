@@ -23,13 +23,39 @@ except ImportError:
     dicom2nifti = None
 
 
-def convert_dicom_to_nifti(dicom_dir: str, output_dir: str, output_filename: str) -> str:
+def _select_series_dir(dicom_dir: str, preferred_region: str = "abdomen") -> str:
+    """
+    dicom_dir birden fazla seri içeriyorsa (hasta/tetkik klasörü) DICOM başlıklarına göre
+    en uygun aksiyel yumuşak doku serisinin klasörünü döndürür. Tek seri varsa aynısını verir.
+    """
+    try:
+        from series_selector import find_candidate_dirs, rank_series, describe
+        cands = find_candidate_dirs(dicom_dir)
+        if len(cands) <= 1:
+            return dicom_dir
+        ranked = [r for r in rank_series(cands, preferred_region) if r["score"] > -1e5]
+        if ranked:
+            print(f"[INFO] {len(cands)} seri bulundu; seçilen: {describe(ranked[0])}")
+            return ranked[0]["path"]
+    except Exception as exc:  # noqa: BLE001
+        print(f"[UYARI] Otomatik seri seçimi yapılamadı ({exc}); verilen klasör kullanılıyor.")
+    return dicom_dir
+
+
+def convert_dicom_to_nifti(dicom_dir: str, output_dir: str, output_filename: str,
+                           auto_select_series: bool = True, preferred_region: str = "abdomen") -> str:
     """
     DICOM serisini koordinat, yönelim ve spacing kaybı olmadan NIfTI (.nii.gz) formatına çevirir.
     Önce dicom2nifti dener; hata verirse SimpleITK GDCM motoruna geçer.
+
+    auto_select_series=True iken klasör birden fazla seri içeriyorsa (ör. hasta klasörü) en uygun
+    batın serisi DICOM başlıklarına göre seçilir; "en büyük dosya" (genelde ince toraks/kemik
+    rekonstrüksiyonu) seçilmez. Seri zaten elle/otomatik seçildiyse False verin.
     """
     os.makedirs(output_dir, exist_ok=True)
     output_path = os.path.join(output_dir, output_filename)
+    if auto_select_series:
+        dicom_dir = _select_series_dir(dicom_dir, preferred_region)
     print(f"[INFO] DICOM dönüştürülüyor: {dicom_dir} -> {output_path}")
 
     # 1. Yöntem: dicom2nifti

@@ -175,13 +175,6 @@ echo "=== Eğitim Tamamlandı! Model Ağırlıkları nnUNet_results Klasöründe
     return script_path
 
 
-if __name__ == "__main__":
-    print("=== HepaRECIST-AI: nnU-Net v2 Veri Hazırlama Modülü ===")
-    target_base = os.path.abspath("./nnunet_data")
-    env_paths = setup_nnunet_environment(target_base, dataset_id=1, dataset_name="AbdominalTumor")
-    generate_cloud_training_script(env_paths)
-
-
 def _patient_key(case_id: str) -> str:
     """'hasta_012_t1' -> 'hasta_012' (zaman noktası soneki atılır)."""
     parts = case_id.split("_")
@@ -250,3 +243,42 @@ def make_patient_level_splits(nnunet_paths: Dict[str, str], case_ids, n_folds: i
     print(f"[INFO] Hasta düzeyinde bölme: {len(train_patients)} eğitim / {len(test_patients)} test hastası, {k} kat.")
     return {"train_cases": train_cases, "test_cases": sorted(test_cases),
             "test_patients": test_patients, "splits": splits}
+
+
+def restore_split_state(nnunet_paths: Dict[str, str]) -> int:
+    """
+    Önceki bir çalıştırmanın hasta-düzeyi bölmesini geri alır: imagesTs/labelsTs içindeki
+    dosyaları imagesTr/labelsTr'ye taşır ve eski splits dosyalarını siler.
+    Böylece yeniden çalıştırma (resume) her vakayı doğru yerde görür ve eski test
+    dosyaları yeni bölmeyle çakışıp eğitim/test sızıntısı oluşturmaz.
+    """
+    raw = nnunet_paths["dataset_dir"]
+    images_ts = nnunet_paths["imagesTs"]
+    labels_ts = os.path.join(raw, "labelsTs")
+    moved = 0
+    for src_dir, dst_dir in ((images_ts, nnunet_paths["imagesTr"]), (labels_ts, nnunet_paths["labelsTr"])):
+        if not os.path.isdir(src_dir):
+            continue
+        for name in os.listdir(src_dir):
+            if not name.endswith(".nii.gz"):
+                continue
+            dst = os.path.join(dst_dir, name)
+            if os.path.exists(dst):
+                os.remove(os.path.join(src_dir, name))   # Tr'deki kopya esas alınır
+            else:
+                shutil.move(os.path.join(src_dir, name), dst)
+                moved += 1
+    for fname in ("splits_final.json", "patient_split.json"):
+        pth = os.path.join(raw, fname)
+        if os.path.exists(pth):
+            os.remove(pth)
+    if moved:
+        print(f"[INFO] Önceki bölme geri alındı: {moved} dosya imagesTr/labelsTr'ye taşındı.")
+    return moved
+
+
+if __name__ == "__main__":
+    print("=== HepaRECIST-AI: nnU-Net v2 Veri Hazırlama Modülü ===")
+    target_base = os.path.abspath("./nnunet_data")
+    env_paths = setup_nnunet_environment(target_base, dataset_id=1, dataset_name="AbdominalTumor")
+    generate_cloud_training_script(env_paths)

@@ -54,8 +54,9 @@ Onkolojik tedavi süreçlerinde (kemoterapi, radyoterapi, hedefe yönelik tedavi
 | Yetenek | Açıklama |
 |---|---|
 | 🧠 **8-Sınıflı 3D Segmentasyon** | Karaciğer, Dalak, Böbrekler, Pankreas, Safra Kesesi, Mide, Aorta ve Tümör/Metastaz Lezyonlarının (Label 8) 3D olarak ayrıştırılması. |
-| 🔬 **Radyomik Güvenlik Filtresi** | 3D Küresellik ($\Psi$), Doku Entropisi (GLCM) ve HU yoğunluk dağılımı ile Malign, Benign (Kist) ve Vasküler doku ayrımı. |
-| 🛡️ **Radyolog Onay Kuyruğu** | Güven skoru $<0.75$ olan sınırda veya belirsiz lezyonları hekim incelemesine yönlendiren Human-in-the-Loop koruma mekanizması. |
+| 🔬 **Radyomik Ön-Kategori** | 3D Küresellik ($\Psi$), HU ortalama/std/IQR ile kural tabanlı **dansite ön-kategorisi** (kistik görünümlü / solid / hiperdens / belirsiz). Tanı değildir; eşikler doğrulanmamıştır. |
+| 🛡️ **Radyolog Onay Kuyruğu** | Sabit güven skoru yoktur; her aday lezyon `needs_review=True` ile radyolog onayına gider (Human-in-the-Loop). |
+| 🗂️ **Başlık Tabanlı Seri Seçimi** | Eğitim verisi hazırlarken DICOM serisi klasör adına değil kesit kalınlığı, SeriesDescription, kernel, yönelim ve kapsamaya göre seçilir; organ QC başarısızsa yedek seri denenir (`series_selector.py`, `dataset_qc.py`). |
 | 🎯 **4D B-Spline Deformable Match** | $t_0$ (Baseline) ve $t_1$ (Follow-up) arasındaki solunum deformasyonlarını gideren B-Spline Registration + Hungarian optimizasyon algoritması. |
 | ⚖️ **Kuralcı RECIST 1.1 Karar Motoru** | Eisenhauer 2009 kurallarına tam uyumlu; Nadir takibi yapan, CR / PR / SD / PD kararlarını deterministik üreten motor. |
 | 📄 **Çift Modlu Klinik Raporlama** | Çevrimdışı deterministik klinik şablon modu veya sıfır halüsinasyon kısıtlı (`temperature=0.0`) Gemini LLM açıklama modu. |
@@ -149,7 +150,8 @@ Zaman serisi çekimlerde ($t_0 \rightarrow t_1$) lezyon takibinin doğruluğu ik
 
 1. **SimpleITK Deformable Registration:** Hasta organlarının solunum ve pozisyon kaynaklı kaymalarını düzeltmek için $t_0$ görüntüsü, $t_1$ görüntüsüne Rigid (Euler3D) ve ardından B-Spline elastik deformasyon alanı ile hizalanır.
 2. **Hibrit Hungarian Maliyet Matrisi:** $t_0$ ve $t_1$ lezyonları arasındaki mesafe ve geometri şu maliyet formülü ile eşleştirilir:
-   $$\text{Maliyet} = 0.50 \cdot D_{\text{Öklid}} + 0.30 \cdot \left|1 - \frac{V_{t1}}{V_{t0}}\right| + 0.20 \cdot \left|1 - \frac{d_{t1}}{d_{t0}}\right|$$
+   $$\text{Maliyet} = 0.60 \cdot D_{\text{Öklid}} + 0.20 \cdot \frac{|V_{t1}-V_{t0}|}{V_{\max}} \cdot D_{\max} + 0.20 \cdot \frac{|d_{t1}-d_{t0}|}{d_{\max}} \cdot D_{\max}$$
+   *(Varsayılan $D_{\max}=25\text{ mm}$: bu mesafenin ötesindeki çiftler eşleşmez. Bazal lezyonun takip uzayındaki konumu yerleştirilemezse eşleşmez ve radyolog incelemesine düşer.)*
    - **Eşleşen Lezyonlar:** Çap değişimi ölçülerek SOD (Sum of Diameters) hesabına eklenir.
    - **Eşleşmeyen $t_1$ Adayları:** Potansiyel **Yeni Lezyon** adayı olarak işaretlenir.
    - **Eşleşmeyen $t_0$ Adayları:** **Tamamen Kaybolan (Regressed)** lezyon kabul edilir.
@@ -178,7 +180,10 @@ c:\Projects\YazOkuluDetect\
 │   ├── MainWindow.xaml         # Koyu modlu modern hekim kokpiti tasarımı
 │   ├── MainWindow.xaml.cs      # fo-dicom entegrasyonu, REST istemcisi ve durum kontrolü
 │   └── YazOkuluDetectUI.csproj # WPF proje ve bağımlılık tanımları
-├── preprocess.py               # DICOM -> NIfTI, HU Windowing (-35/+115), 1mm³ izotropik resampling
+├── series_selector.py          # DICOM BAŞLIĞINA dayalı seri seçici (kalınlık, açıklama, kernel, yönelim)
+├── dataset_qc.py               # Organ hacmi QC + doktor için ITK-SNAP'sız önizleme PNG'si
+├── tests/                      # pytest: RECIST, seri seçici, eşleştirme, veri hazırlama (python -m pytest tests)
+├── preprocess.py               # DICOM -> NIfTI (ham HU korunur), 1mm³ izotropik resampling
 ├── inference.py                # 3D nnU-Net v2 çıkarım motoru & Güvenli Mock modu
 ├── radiomics_module.py         # 3D Küresellik, GLCM Entropi ve HU doku sınıflandırma motoru
 ├── matching_engine.py          # SimpleITK B-Spline Deformable Registration & Hungarian Lezyon Eşleme
@@ -245,6 +250,26 @@ cd c:\Projects\YazOkuluDetect
 dotnet run --project YazOkuluDetectUI\YazOkuluDetectUI.csproj
 ```
 *(Alternatif olarak `YazOkuluDetectUI\YazOkuluDetectUI.csproj` dosyasını Visual Studio 2022 ile açıp `F5` tuşuna basabilirsiniz).*
+
+---
+
+## 🧪 Eğitim Verisi Hazırlama (Colab) ve Seri Seçimi
+
+PACS dışa aktarımlarında klasör adları anonim hash'tir; bu yüzden seri **DICOM başlıklarından** seçilir
+(batın için hedef 2.5 mm, yumuşak doku kernel'i; kemik/akciğer/MPR/koronal/scout elenir).
+
+```bash
+# 1) Dosya üretmeden hangi serinin seçileceğini ve nedenini gör (series_selection_report.csv yazar)
+python prepare_training_data.py --dicom_root "<dicom>" --output_dir "<cikti>" --list_series
+
+# 2) Çalıştır (QC başarısız olursa en fazla 2 aday seri denenir)
+python prepare_training_data.py --dicom_root "<dicom>" --output_dir "<cikti>" --preferred_region abdomen --include_unlabeled
+```
+
+- Çıktılar: `series_manifest.json` (vaka → kaynak seri), `qc_report.csv`, `qc_previews/*.png`.
+- Seçici sürümü değişince veya manifest'te kaynağı doğrulanamayan eski vakalar **otomatik yeniden üretilir** (`--trust_existing` ile kapatılır).
+- Yanlış seçilen vaka için `--series_override ornek.json` (`{"hasta_005_t1": "/yol/seri_klasoru"}`). `--strict_qc` QC'yi geçemeyenleri veri setine almaz.
+- Eğitilmiş model için `models/` altına `nnUNet_results` içindeki trainer klasörünün **tamamı** konur (`plans.json`, `dataset.json`, `fold_X/checkpoint_final.pth`); tek başına `.pth` yeterli değildir.
 
 ---
 

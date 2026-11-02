@@ -41,14 +41,14 @@ Resampling (1mm³)   / Safe Mock         / Vasküler          Hungarian Match   
   * Vaka sayısından bağımsız olarak (3 vaka veya 500+ vaka) klasördeki tüm NIfTI dosyalarını tarar ve nnU-Net v2 `Dataset001_LiverLesion` hiyerarşisine (`imagesTr`, `labelsTr`) dönüştürür.
   * Otomatik `dataset.json` dosyasını üretir ve RunPod GPU sunucuları için `run_cloud_training.sh` Bash script'ini hazırlar.
 * **`inference.py`**:
-  * Model klasöründe (`./models`) eğitilmiş ağırlıklar (`checkpoint_final.pth`) varsa **gerçek nnU-Net 3D AI çıkarımını** çalıştırır.
-  * Ağırlıklar henüz yüklenmemişse geliştirme/test ortamını aksatmamak için **güvenli Mock Modu** ile simüle 3D maske üretir.
+  * Model klasöründe (`./models`) eğitilmiş nnU-Net (plans.json + dataset.json + `fold_X/checkpoint_final.pth`) varsa **gerçek 3D nnU-Net çıkarımını** çalıştırır.
+  * Model yoksa **hata (503) verir; sahte maske üretmez**. Test için `allow_mock=True` / `HEPARECIST_ALLOW_MOCK=1` ile açıkça istenirse maske `is_mock=True` işaretlenir.
 
 #### 🧠 Faz 3: Radiomics Sınıflandırma Modülü (Komşu Patoloji Ayrımı)
 * **`radiomics_module.py`**:
-  * 3D lezyon adayları için **Şekil (Yuvarlaklık/Sphericity)**, **Doku Heterojenliği (Entropi/GLCM)** ve **HU Yoğunluk İstatistikleri (Mean, Std, Percentiles)** çıkarır.
-  * Adayları **Malign (Tümör/Metastaz)**, **Benign (Kist: 0-20 HU, homojen)** veya **Vasküler/Kalsifikasyon (>120 HU)** olarak sınıflandırır.
-  * Her lezyon için $0.0 - 1.0$ arası Güven Skoru (Confidence Score) üretir. Skor $<0.75$ ise `needs_review = True` bayrağı ile C# arayüzündeki **Radyolog Onay Kuyruğu**'na sevk eder.
+  * 3D lezyon adayları için **Şekil (Küresellik)** ve **HU istatistikleri (Mean, Std, IQR)** çıkarır.
+  * Adayları kural tabanlı **dansite ön-kategorisine** ayırır (kistik görünümlü / solid / hiperdens / belirsiz). Bu **tanı değildir**, eşikler doğrulanmamıştır ve kontrast fazı hesaba katılmaz.
+  * Sabit "güven skoru" üretilmez; **her aday** `needs_review = True` ile Radyolog Onay Kuyruğu'na gider.
 
 #### 🎯 Faz 4: Longitudinal Registration & Hibrit Lezyon Eşleştirme Motoru
 * **`lesion_geometry.py`**:

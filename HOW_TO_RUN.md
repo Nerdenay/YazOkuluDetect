@@ -81,10 +81,10 @@ Uygulama açıldığında sol üstte **"Python API: Bağlı (http://127.0.0.1:80
 
 2. **Görüntü Ön İşleme (Preprocessing):**
    * **"1. DICOM Ön İşleme"** butonuna tıklayın.
-   * Sunucu DICOM serisini NIfTI (`.nii.gz`) formatına dönüştürecek, HU Windowing (WL:40, WW:150) uygulayacak ve $1.0\text{ mm}^3$ izotropik çözünürlüğe yeniden örnekleyecektir (Resampling).
+   * Sunucu DICOM serisini NIfTI (`.nii.gz`) formatına dönüştürecek (klasörde birden fazla seri varsa DICOM başlığına göre uygun batın serisini seçer), **ham HU değerlerini koruyacak** ve $1.0\text{ mm}^3$ izotropik çözünürlüğe yeniden örnekleyecektir (HU penceresi yalnızca görselleştirmede uygulanır).
 
 3. **AI Segmentasyon (Lezyon Tespiti):**
-   * **"2. AI Segmentasyon (Mock)"** butonuna tıklayın.
+   * Model yoksa **\"2. AI Segmentasyon\"** 503 hatası verir (sahte sonuç üretilmez). Test için `/predict-mock` kullanılır.
    * Sunucu 3D lezyon maskesini üretecek, lezyon hacmini ($mm^3$) ve 2D Feret çapını ($mm$) hesaplayacaktır.
 
 4. **RECIST 1.1 Karar Motoru & Raporlama:**
@@ -119,7 +119,11 @@ Kod yapısını incelemek isteyenler için ana modüller ve işlevleri:
 ## ❓ Sıkça Sorulan Sorular / Sorun Giderme
 
 * **Soru: Model eğitimi henüz yapılmadı mı?**
-  * **Cevap:** Sistem mimarisi %100 tamamlanmıştır. Ağırlıklar yüklenene kadar sistem **güvenli Mock modunda** çalışarak tüm boru hattını eksiksiz test etmeye imkan verir. Eğitilmiş `.pth` model dosyası `./models/` klasörüne konduğu an sistem otomatik olarak canlı AI moduna geçer.
+  * **Cevap:** Gerçek analiz için eğitilmiş nnU-Net gerekir. Model yoksa `/predict`, `/pipeline`, `/pipeline-single` **503** döner; sahte sonuç üretilmez. Yalnızca test için `/predict-mock` veya `HEPARECIST_ALLOW_MOCK=1` kullanın (sonuç `is_mock=true` işaretlenir). `models/` altına `nnUNet_results` içindeki trainer klasörünün **tamamı** (`plans.json`, `dataset.json`, `fold_X/checkpoint_final.pth`) kopyalanmalıdır; yalnızca `.pth` dosyası yeterli değildir.
+* **Soru: Eğitim verisi hazırlarken yanlış seri (toraks/0.625 mm) seçiliyor.**
+  * **Cevap:** Seri artık DICOM başlıklarından seçilir. Önce `python prepare_training_data.py --dicom_root ... --output_dir ... --list_series` ile seçimi ve gerekçeleri görün; yanlış vaka için `--series_override` kullanın. Çıktı klasöründeki `qc_report.csv` ve `qc_previews/` doktorun hızlı kontrolü içindir.
+* **Soru: Testleri nasıl çalıştırırım?**
+  * **Cevap:** `pip install pytest` sonra `python -m pytest tests`.
 * **Soru: `dotnet` komutu bulunamadı hatası alıyorum.**
   * **Cevap:** Bilgisayarınızda .NET 9.0 SDK yüklü olduğundan emin olun veya projeyi doğrudan Visual Studio 2022 ile açıp F5'e basın.
 

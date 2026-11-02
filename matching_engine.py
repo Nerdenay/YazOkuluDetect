@@ -123,6 +123,24 @@ def warp_baseline_mask(baseline_mask_path: str, followup_nifti: str,
     return output_warped_mask_path
 
 
+def invert_point(transform: sitk.Transform, target_point, iterations: int = 30,
+                 tolerance_mm: float = 0.05, max_residual_mm: float = 1.0):
+    """
+    T(q) = target_point denklemini çözer (sabit nokta iterasyonu). T takip->bazal yönündedir;
+    bu yüzden bazal bir noktanın takip uzayındaki karşılığını bulmak için kullanılır.
+    Yakınsamazsa (kalıntı > max_residual_mm) None döner.
+    """
+    p = np.asarray(target_point, dtype=float)
+    q = p.copy()
+    for _ in range(iterations):
+        err = np.asarray(transform.TransformPoint(tuple(float(v) for v in q)), dtype=float) - p
+        if np.linalg.norm(err) < tolerance_mm:
+            break
+        q = q - err
+    residual = np.linalg.norm(np.asarray(transform.TransformPoint(tuple(float(v) for v in q)), dtype=float) - p)
+    return q if residual <= max_residual_mm else None
+
+
 # ── 2. KAYIT KALİTE KONTROLÜ ─────────────────────────────────────────────────
 
 def registration_qc(warped_bl_labels: np.ndarray, fu_labels: np.ndarray,
@@ -166,7 +184,10 @@ def match_lesions_hungarian(baseline_lesions: List[Dict], followup_lesions: List
         return empty
 
     def pos(l):
-        return np.asarray(l.get("centroid_fu_mm") or l["centroid_mm"], dtype=float)
+        """Bazal lezyonlar için takip uzayındaki merkez; yerleştirilemediyse None (eşleşmez)."""
+        if "centroid_fu_mm" in l:
+            return None if l["centroid_fu_mm"] is None else np.asarray(l["centroid_fu_mm"], dtype=float)
+        return np.asarray(l["centroid_mm"], dtype=float)
 
     all_l = baseline_lesions + followup_lesions
     max_vol = max(l["volume_mm3"] for l in all_l) or 1.0
@@ -175,8 +196,12 @@ def match_lesions_hungarian(baseline_lesions: List[Dict], followup_lesions: List
     cost = np.full((n_bl, n_fu), 1e5)
     dist = np.zeros((n_bl, n_fu))
     for i, bl in enumerate(baseline_lesions):
+        bl_p = pos(bl)
+        if bl_p is None:
+            dist[i, :] = np.inf
+            continue
         for j, fu in enumerate(followup_lesions):
-            d = float(np.linalg.norm(pos(bl) - np.asarray(fu["centroid_mm"], dtype=float)))
+            d = float(np.linalg.norm(bl_p - np.asarray(fu["centroid_mm"], dtype=float)))
             dist[i, j] = d
             if d <= max_distance_mm:
                 cost[i, j] = (w_centroid * d
@@ -305,7 +330,11 @@ def run_longitudinal_analysis(baseline_ct: str, baseline_mask: str,
             p = fu_mask_img.TransformContinuousIndexToPhysicalPoint([com[2], com[1], com[0]])
             les["centroid_fu_mm"] = [round(float(c), 2) for c in p]
         else:
-            les["centroid_fu_mm"] = None  # Çok küçük lezyon taşımada kayboldu; doğal merkez kullanılır
+            # Çok küçük lezyon etiket haritasında kayboldu: merkezi dönüşümün tersiyle takip uzayına taşı.
+            # Bu da başarısızsa None kalır ve lezyon eşleşmez (radyolog incelemesine düşer);
+            # iki farklı koordinat uzayı ASLA karıştırılmaz.
+            inv = invert_point(transform, les["centroid_mm"])
+            les["centroid_fu_mm"] = [round(float(c), 2) for c in inv] if inv is not None else None
 
     # 3. Kayıt kalite kontrolü
     print("[3/5] Kayıt kalitesi (organ Dice) kontrol ediliyor...")

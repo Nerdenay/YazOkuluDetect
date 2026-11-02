@@ -23,6 +23,30 @@ class ModelUnavailableError(RuntimeError):
     """Gerçek model çıkarımı yapılamadığında fırlatılır (sahte sonuç üretilmez)."""
 
 
+def find_nnunet_model_folder(model_dir: str):
+    """
+    nnU-Net v2 eğitilmiş model klasörünü bulur: içinde plans.json + dataset.json ve
+    en az bir fold_X/checkpoint_final.pth bulunan klasör.
+    Dönüş: (klasör_yolu, [fold numaraları]) veya None.
+
+    Beklenen yerleşim (nnUNet_results içindeki trainer klasörünün TAMAMI kopyalanır):
+        models/nnUNetTrainer__nnUNetPlans__3d_fullres/
+            plans.json, dataset.json, fold_0/checkpoint_final.pth, ...
+    """
+    if not model_dir or not os.path.isdir(model_dir):
+        return None
+    for root, dirs, files in os.walk(model_dir):
+        if "plans.json" in files and "dataset.json" in files:
+            folds = []
+            for d in dirs:
+                if d.startswith("fold_") and d.split("_", 1)[1].isdigit() and \
+                        os.path.exists(os.path.join(root, d, "checkpoint_final.pth")):
+                    folds.append(int(d.split("_", 1)[1]))
+            if folds:
+                return root, sorted(folds)
+    return None
+
+
 # ── ANA ÇIKARIM FONKSİYONU ───────────────────────────────────────────────────
 
 def run_segmentation_inference(
@@ -46,12 +70,14 @@ def run_segmentation_inference(
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
-    # ./models/ klasöründe checkpoint_final.pth veya .pth ara
-    has_weights = False
-    if os.path.exists(model_dir):
-        for root, _, files in os.walk(model_dir):
-            if any(f.endswith('.pth') or f.endswith('.pt') for f in files):
-                has_weights = True
+    # Geçerli bir nnU-Net model klasörü (plans.json + dataset.json + fold_X/checkpoint_final.pth) ara
+    found_model = find_nnunet_model_folder(model_dir)
+    has_weights = found_model is not None
+    stray_weights = False
+    if not has_weights and os.path.exists(model_dir):
+        for _root, _, files in os.walk(model_dir):
+            if any(f.endswith(".pth") or f.endswith(".pt") for f in files):
+                stray_weights = True
                 break
 
     is_mock = True
@@ -72,9 +98,10 @@ def run_segmentation_inference(
                 perform_everything_on_device=False,
                 device=device
             )
+            model_folder, folds = found_model
             predictor.initialize_from_trained_model_folder(
-                model_dir,
-                use_folds=(0,),
+                model_folder,
+                use_folds=tuple(folds),
                 checkpoint_name='checkpoint_final.pth'
             )
 
@@ -103,8 +130,13 @@ def run_segmentation_inference(
             _generate_mock_mask(input_nifti_path, output_mask_path, lesion_label_id=lesion_label_id)
     else:
         if not allow_mock:
+            hint = ""
+            if stray_weights:
+                hint = (" .pth dosyası bulundu ancak klasör yapısı geçersiz: nnUNet_results içindeki "
+                        "trainer klasörünün TAMAMI (plans.json, dataset.json, fold_X/checkpoint_final.pth) "
+                        "model klasörüne kopyalanmalıdır.")
             raise ModelUnavailableError(
-                f"Model ağırlıkları bulunamadı ({model_dir}). Gerçek hasta verisi için eğitilmiş "
+                f"Geçerli nnU-Net modeli bulunamadı ({model_dir}).{hint} Gerçek hasta verisi için eğitilmiş "
                 "nnU-Net modeli gereklidir. Test için allow_mock=True / HEPARECIST_ALLOW_MOCK=1 kullanın.")
         print(f"[TEST] Model ağırlıkları yok ({model_dir}); allow_mock açık, SAHTE maske üretiliyor.")
         _generate_mock_mask(input_nifti_path, output_mask_path, lesion_label_id=lesion_label_id)
@@ -145,18 +177,18 @@ def _generate_mock_mask(input_nifti_path: str, output_mask_path: str, lesion_lab
     Böylece tüm boru hattı (Hungarian eşleştirme, RECIST SOD hesabı) eksiksiz test edilebilir.
     """
     image = sitk.ReadImage(input_nifti_path)
-    volume = sitk.GetArrayFromImage(image)
+    shape = sitk.GetArrayViewFromImage(image).shape
 
-    mask_volume = np.zeros_like(volume, dtype=np.uint8)
-    z_mid, y_mid, x_mid = [dim // 2 for dim in volume.shape]
+    mask_volume = np.zeros(shape, dtype=np.uint8)
+    z_mid, y_mid, x_mid = [dim // 2 for dim in shape]
 
     # Sahte Karaciğer Parankimi (Label 1)
-    mask_volume[max(0, z_mid-30):min(volume.shape[0], z_mid+30),
-                max(0, y_mid-50):min(volume.shape[1], y_mid+50),
-                max(0, x_mid-60):min(volume.shape[2], x_mid+60)] = 1
+    mask_volume[max(0, z_mid-30):min(shape[0], z_mid+30),
+                max(0, y_mid-50):min(shape[1], y_mid+50),
+                max(0, x_mid-60):min(shape[2], x_mid+60)] = 1
 
-    # Karaciğer içine 16x16x16 mm boyutunda Sahte Malign Lezyon (Label 8)
-    mask_volume[z_mid-8:z_mid+8, y_mid-8:y_mid+8, x_mid-8:x_mid+8] = lesion_label_id
+    # Karaciğer içine ~16x16x16 voksel Sahte Malign Lezyon (Label 8); küçük hacimlerde sınırlara kırpılır
+    mask_volume[max(0, z_mid-8):z_mid+8, max(0, y_mid-8):y_mid+8, max(0, x_mid-8):x_mid+8] = lesion_label_id
 
     mask_image = sitk.GetImageFromArray(mask_volume)
     mask_image.CopyInformation(image)
