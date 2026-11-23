@@ -315,10 +315,10 @@ def run_longitudinal_analysis(baseline_ct: str, baseline_mask: str,
     print("[2/5] Rigid + B-Spline kayıt hesaplanıyor...")
     transform, reg_metrics = register_baseline_to_followup(baseline_ct, followup_ct, reg_ct_path)
 
-    # Bazal organ maskesi (QC + yeni lezyon kontrolü) ve lezyon kimlik haritası taşınır
-    warped_bl = sitk.GetArrayFromImage(warp_label_image(bl_mask_img, fu_mask_img, transform))
-    sitk.WriteImage(sitk.Cast(warp_label_image(bl_mask_img, fu_mask_img, transform), sitk.sitkUInt8),
-                    warped_mask_path)
+    # Bazal organ maskesi (QC + yeni lezyon kontrolü) ve lezyon kimlik haritası taşınır (tek örnekleme)
+    warped_bl_img = warp_label_image(bl_mask_img, fu_mask_img, transform)
+    warped_bl = sitk.GetArrayFromImage(warped_bl_img)
+    sitk.WriteImage(sitk.Cast(warped_bl_img, sitk.sitkUInt8), warped_mask_path)
     inst_img = sitk.GetImageFromArray(bl_comp.astype(np.uint32))
     inst_img.CopyInformation(bl_mask_img)
     warped_inst = sitk.GetArrayFromImage(warp_label_image(inst_img, fu_mask_img, transform))

@@ -74,7 +74,7 @@ def generate_clinical_report(pipeline_results: Dict[str, Any],
             lesion_count_fu=lesion_count_fu, matched_pairs=matched_pairs,
             new_lesions=new_lesions, disappeared=disappeared,
             regions=regions, needs_review=needs_review,
-            patient_info=patient_info, api_key=llm_api_key, review=review
+            patient_info=patient_info, api_key=llm_api_key, is_mock=is_mock, review=review
         )
         report_source = "LLM Destekli (anonim veriyle)"
     else:
@@ -158,7 +158,8 @@ def _generate_template_report(decision, explanation, change_pct, sod_baseline, s
         "PR": "KISMİ YANIT (Partial Response - PR)",
         "SD": "STABİL HASTALIK (Stable Disease - SD)",
         "PD": "İLERLEYEN HASTALIK (Progressive Disease - PD)",
-        "NE": "DEĞERLENDİRİLEMEZ (Not Evaluable - NE)"
+        "NE": "DEĞERLENDİRİLEMEZ (Not Evaluable - NE)",
+        "BL": "BAZAL TETKİK (Baseline — Karşılaştırma Takibi Bekleniyor)",
     }
     decision_full = decision_titles.get(decision, f"DEĞERLENDİRİLEMEDİ ({decision})")
 
@@ -266,7 +267,8 @@ otomatik değerlendirilmemiştir. Rapor radyolog onayı olmadan klinik karar iç
 def _generate_llm_report(decision, explanation, change_pct, sod_baseline, sod_followup,
                           new_lesion, lesion_count_bl, lesion_count_fu,
                           matched_pairs, new_lesions, disappeared,
-                          regions, needs_review, patient_info, api_key, review=None) -> str:
+                          regions, needs_review, patient_info, api_key,
+                          is_mock=False, review=None) -> str:
     """
     Gemini 2.0 Flash ile Düzce Üniversitesi resmi rapor diline aktarır.
     Halüsinasyonu önlemek için temperature=0.0 ile çalışır.
@@ -282,10 +284,19 @@ def _generate_llm_report(decision, explanation, change_pct, sod_baseline, sod_fo
         )
 
         lesion_lines = []
-        for idx, pair in enumerate(matched_pairs, 1):
-            bl_d = pair.get("baseline_diameter") or pair.get("baseline_lesion", {}).get("diameter_mm", 0.0)
-            fu_d = pair.get("followup_diameter") or pair.get("followup_lesion", {}).get("diameter_mm", 0.0)
-            lesion_lines.append(f"Hedef Lezyon #{idx}: t0: {bl_d:.1f}mm -> t1: {fu_d:.1f}mm")
+        targets = (review or {}).get("targets") or []
+        if targets:
+            for idx, t in enumerate(targets, 1):
+                note = "" if t.get("status") == "matched" else " (takipte bulunamadı)"
+                lesion_lines.append(
+                    f"Hedef Lezyon #{idx} ({t.get('organ','?')}): "
+                    f"t0: {t['baseline_diameter']:.1f}mm -> t1: {t['followup_diameter']:.1f}mm{note}"
+                )
+        else:
+            for idx, pair in enumerate(matched_pairs, 1):
+                bl_d = pair.get("baseline_diameter") or pair.get("baseline_lesion", {}).get("diameter_mm", 0.0)
+                fu_d = pair.get("followup_diameter") or pair.get("followup_lesion", {}).get("diameter_mm", 0.0)
+                lesion_lines.append(f"Hedef Lezyon #{idx}: t0: {bl_d:.1f}mm -> t1: {fu_d:.1f}mm")
 
         prompt = f"""Sen Düzce Üniversitesi Tıp Fakültesi Radyoloji Anabilim Dalı'nda uzman bir radyoloji rapor sekreterisin.
 Aşağıda deterministik kural motoru tarafından üretilmiş KESİN VE DEĞİŞTİRİLEMEZ klinik ölçüm verileri verilmiştir.
@@ -333,7 +344,7 @@ GEREKÇE: {explanation}
             decision, explanation, change_pct, sod_baseline, sod_followup,
             new_lesion, lesion_count_bl, lesion_count_fu,
             matched_pairs, new_lesions, disappeared,
-            regions, needs_review, patient_info=patient_info, is_mock=False, review=review
+            regions, needs_review, patient_info=patient_info, is_mock=is_mock, review=review
         )
 
 

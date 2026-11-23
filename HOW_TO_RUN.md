@@ -100,10 +100,12 @@ Kod yapısını incelemek isteyenler için ana modüller ve işlevleri:
 
 | Dosya Adı | Sorumluluk / İşlev |
 |-----------|--------------------|
-| **`preprocess.py`** | DICOM → NIfTI dönüşümü, HU windowing, 1mm³ izotropik resampling. |
-| **`inference.py`** | nnU-Net v2 AI çıkarım motoru. Model ağırlıkları yoksa güvenli Mock fallback modunda çalışır. |
+| **`preprocess.py`** | DICOM → `int16` NIfTI dönüşümü (ham HU korunur), 1mm³ izotropik resampling. |
+| **`series_selector.py`** | DICOM başlığı (`SliceThickness`, `WindowCenter/Width`, `ConvolutionKernel`, açıklama) + 2-kesit anatomi kontrolüyle doğru seriyi seçer. |
+| **`dataset_qc.py`** | Organ hacmi QC (`organ_qc`) ve doktorun ITK-SNAP açmadan kontrol edebileceği 3 eksenli önizleme PNG üretici. |
+| **`inference.py`** | nnU-Net v2 AI çıkarım motoru. Geçerli model yoksa 503 döner; test için `HEPARECIST_ALLOW_MOCK=1` veya `/predict-mock` kullanılır. |
 | **`lesion_geometry.py`** | 3D lezyon voksellerinden RECIST 1.1 uyumlu kesit bazlı aksiyel 2D Feret maksimum çap ve hacim hesabı. |
-| **`radiomics_module.py`** | 3D lezyon adayları için Şekil, Doku (Entropi) ve HU istatistikleri çıkararak **Malign / Benign / Vasküler** ayrımı yapar ve Güven Skoru üretir. |
+| **`radiomics_module.py`** | 3D lezyon adayları için 3D Küresellik ($\Psi$) ve HU istatistikleri çıkararak dansite ön-kategorisi verir; her aday `needs_review=True` ile hekime gider. |
 | **`matching_engine.py`** | SimpleITK Rigid + B-Spline Deformable Registration ve **Hibrit Hungarian Algorithm** ile 2 zamanlı ($t_0 \leftrightarrow t_1$) lezyon takibi yapar. |
 | **`recist_engine.py`** | Eisenhauer et al. (2009) standartlarında tekil deterministik RECIST 1.1 karar motoru (CR/PR/SD/PD, Nadir takibi, aday lezyon güvenlik protokolü). |
 | **`visualizer.py`** | Aksiyel 2D kesit, lezyon renklendirme ve 4D yan yana (side-by-side) karşılaştırma paneli üreticisi. |

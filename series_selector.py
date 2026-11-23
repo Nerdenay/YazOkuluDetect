@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover
     pydicom = None
 
 # Seçici mantığı değiştiğinde artırın; eski çıktılar "bayat" sayılır ve yeniden üretilir.
-SELECTOR_VERSION = 2
+SELECTOR_VERSION = 3
 
 EXCLUDED_DIR_NAMES = {"REPORTS", "RA64", "RA32", "COMMON", "BIN"}
 EXCLUDED_FILE_NAMES = {"DICOMDIR", "REPORTS.TXT", "DESCRIPT.ION"}
@@ -50,6 +50,7 @@ _DICOM_TAGS = [
     "SliceThickness", "SpacingBetweenSlices", "ConvolutionKernel",
     "ContrastBolusAgent", "Rows", "Columns", "PixelSpacing",
     "ImageOrientationPatient", "ImagePositionPatient", "StudyDate",
+    "WindowCenter", "WindowWidth",
 ]
 
 # ── Anahtar kelime kümeleri (Türkçe karakterler normalize edilir) ────────────
@@ -80,6 +81,14 @@ def _has_prefix(tokens: List[str], prefixes: Tuple[str, ...]) -> bool:
 
 
 def _to_float(v: Any) -> Optional[float]:
+    if v is None:
+        return None
+    if not isinstance(v, (str, bytes)):
+        try:
+            it = iter(v)
+            v = next(it, None)
+        except TypeError:
+            pass
     try:
         f = float(v)
         return f if np.isfinite(f) else None
@@ -143,6 +152,9 @@ def read_series_info(dirpath: str, n_sample: int = 3) -> Dict[str, Any]:
         "spacing_between_slices": None, "kernel": "", "contrast": "",
         "rows": None, "columns": None, "pixel_spacing": None,
         "is_axial": None, "extent_mm": None, "n_series_uids": 0,
+        "window_center": None, "window_width": None,
+        "lung_fraction": None, "soft_fraction": None,
+        "_z_order_asc": None,
     }
     if pydicom is None or count == 0:
         return info
@@ -151,6 +163,7 @@ def read_series_info(dirpath: str, n_sample: int = 3) -> Dict[str, Any]:
     first = None
     uids = set()
     zs: List[float] = []
+    z_by_idx: List[Tuple[int, float]] = []
     for i in idxs:
         try:
             ds = pydicom.dcmread(os.path.join(dirpath, names[i]), stop_before_pixels=True,
@@ -169,6 +182,7 @@ def read_series_info(dirpath: str, n_sample: int = 3) -> Dict[str, Any]:
             ipp = [float(x) for x in ds.ImagePositionPatient]
             normal = np.cross(iop[:3], iop[3:])
             zs.append(float(np.dot(ipp, normal)))
+            z_by_idx.append((i, float(ipp[2])))
         except Exception:  # noqa: BLE001
             pass
     if first is None:
@@ -190,6 +204,8 @@ def read_series_info(dirpath: str, n_sample: int = 3) -> Dict[str, Any]:
         info["image_type"] = []
     info["slice_thickness"] = _to_float(getattr(ds, "SliceThickness", None))
     info["spacing_between_slices"] = _to_float(getattr(ds, "SpacingBetweenSlices", None))
+    info["window_center"] = _to_float(getattr(ds, "WindowCenter", None))
+    info["window_width"] = _to_float(getattr(ds, "WindowWidth", None))
     kern = getattr(ds, "ConvolutionKernel", "")
     if isinstance(kern, str):
         info["kernel"] = kern
@@ -210,6 +226,8 @@ def read_series_info(dirpath: str, n_sample: int = 3) -> Dict[str, Any]:
         info["is_axial"] = bool(abs(np.cross(iop[:3], iop[3:])[2]) >= 0.9)
     except Exception:  # noqa: BLE001
         info["is_axial"] = None
+    if len(z_by_idx) >= 2:
+        info["_z_order_asc"] = z_by_idx[-1][1] >= z_by_idx[0][1]
 
     step = None
     sbs = info["spacing_between_slices"]
@@ -225,6 +243,76 @@ def read_series_info(dirpath: str, n_sample: int = 3) -> Dict[str, Any]:
     return info
 
 
+def _sample_anatomy_hu(dirpath: str, z_order_asc: Optional[bool] = None
+                       ) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Hızlı 2-kesit anatomi kontrolü (yalnızca gövdenin kaudal-orta %35 ve %50 kesitleri):
+    PACS başlıkları boş/yanıltıcı olsa bile toraks-only taramayı (orta kesitler akciğer
+    havasıyla dolu) batın/torakoabdominal taramadan (orta kesitler solid karın dokusu) ayırır.
+    PixelData yoksa veya sıkıştırma çözülemezse (None, None) döner.
+    """
+    if pydicom is None:
+        return None, None
+    try:
+        from scipy import ndimage
+        names = sorted(valid_dicom_files(
+            [f for f in os.listdir(dirpath) if os.path.isfile(os.path.join(dirpath, f))]))
+    except OSError:
+        return None, None
+    n = len(names)
+    if n < 5:
+        return None, None
+
+    # Fiziksel olarak inferiordan (ayak) %35 ve %50 konumları
+    fracs = (0.35, 0.50) if z_order_asc is not False else (0.65, 0.50)
+    idxs = sorted({min(n - 1, max(0, int(round(f * (n - 1))))) for f in fracs})
+
+    lung_vals, soft_vals = [], []
+    for i in idxs:
+        try:
+            ds = pydicom.dcmread(os.path.join(dirpath, names[i]), force=True)
+            if "PixelData" not in ds:
+                continue
+            arr = ds.pixel_array
+            if arr.ndim != 2 or min(arr.shape) < 64:
+                continue
+            slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
+            intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
+            step = max(1, arr.shape[0] // 128)
+            hu = arr[::step, ::step].astype(np.float32) * slope + intercept
+            wall = ndimage.binary_closing(hu > -300.0, iterations=2)
+            body = ndimage.binary_fill_holes(wall)
+            labeled, n_comp = ndimage.label(body)
+            if n_comp == 0:
+                continue
+            sizes = ndimage.sum(body, labeled, range(1, n_comp + 1))
+            main_body = labeled == (int(np.argmax(sizes)) + 1)
+            area = int(main_body.sum())
+            if area < 150:
+                continue
+            vals = hu[main_body]
+            lung_vals.append(float(np.mean((vals >= -950.0) & (vals <= -350.0))))
+            soft_vals.append(float(np.mean((vals >= -150.0) & (vals <= 300.0))))
+        except Exception:  # noqa: BLE001
+            continue
+    if not lung_vals:
+        return None, None
+    return round(float(np.mean(lung_vals)), 3), round(float(np.mean(soft_vals)), 3)
+
+
+def _window_class(wc: Optional[float], ww: Optional[float]) -> str:
+    """DICOM varsayılan pencere etiketlerinden ön-sınıf: 'bone' | 'lung' | 'soft' | 'unknown'."""
+    if wc is None:
+        return "unknown"
+    if wc <= -250.0:
+        return "lung"
+    if wc >= 200.0 and (ww is None or ww >= 1000.0):
+        return "bone"
+    if -20.0 <= wc <= 100.0 and (ww is None or 150.0 <= ww <= 650.0):
+        return "soft"
+    return "unknown"
+
+
 # ── Puanlama ─────────────────────────────────────────────────────────────────
 
 def _kernel_class(kernel: str) -> str:
@@ -236,12 +324,12 @@ def _kernel_class(kernel: str) -> str:
         return "sharp"
     if any(w in k for w in ("soft", "standard", "std", "body", "abdomen", "smooth")):
         return "soft"
-    m = re.match(r"^(?:br|bl|b|i|h|j)(\d{2})", k)           # Siemens: B30f / I31s / B70f
+    m = re.match(r"^fc(\d{2})", k)                            # Canon: FC01-18 gövde, FC3x kemik, FC5x akciğer
+    if m:
+        return "sharp" if int(m.group(1)) >= 30 else "soft"
+    m = re.match(r"^(?:b|i|h|j|q|u|d)[a-z]?(\d{2})", k)       # Siemens: B30f / Br40d / Bf37 / I31s / Qr40 / B70f
     if m:
         return "sharp" if int(m.group(1)) >= 50 else "soft"
-    m = re.match(r"^fc(\d{2})", k)                            # Canon: FC01 / FC51
-    if m:
-        return "sharp" if int(m.group(1)) >= 40 else "soft"
     if re.match(r"^y[b-d]", k):                               # Philips YB/YC/YD (keskin)
         return "sharp"
     return "unknown"
@@ -323,11 +411,11 @@ def score_series(info: Dict[str, Any], preferred_region: str = "abdomen",
     else:
         d = abs(t - target_thickness)
         if d <= 0.3:
-            add(12000, f"kalınlık {t:g} mm (hedef {target_thickness:g})")
+            add(14000, f"kalınlık {t:g} mm (hedef {target_thickness:g})")
         elif d <= 1.0:
-            add(7000, f"kalınlık {t:g} mm (hedefe yakın)")
+            add(8000, f"kalınlık {t:g} mm (hedefe yakın)")
         elif t < 1.5 and preferred_region == "abdomen":
-            add(-4000, f"kalınlık {t:g} mm (ince rekonstrüksiyon)")
+            add(-8000, f"kalınlık {t:g} mm (ince rekonstrüksiyon)")
         elif d <= 2.6:
             add(3000, f"kalınlık {t:g} mm")
         else:
@@ -340,6 +428,36 @@ def score_series(info: Dict[str, Any], preferred_region: str = "abdomen",
             add(2000, f"yumuşak doku kernel ({info.get('kernel')})")
         elif kc == "sharp":
             add(-8000, f"keskin kernel ({info.get('kernel')})")
+
+    # -- DICOM Pencere (WindowCenter / WindowWidth) ---------------------------
+    wcls = _window_class(info.get("window_center"), info.get("window_width"))
+    if preferred_region == "abdomen":
+        if wcls == "bone":
+            add(-20000, f"kemik penceresi (WL={info.get('window_center'):g}, WW={info.get('window_width')})")
+        elif wcls == "lung":
+            add(-20000, f"akciğer penceresi (WL={info.get('window_center'):g})")
+        elif wcls == "soft":
+            add(3000, f"yumuşak doku penceresi (WL={info.get('window_center'):g})")
+    else:
+        if wcls == "lung":
+            add(4000, f"akciğer penceresi (WL={info.get('window_center'):g})")
+        elif wcls == "bone":
+            add(-20000, f"kemik penceresi (WL={info.get('window_center'):g})")
+
+    # -- Örneklenen kesit anatomisi (akciğer vs batın HU dağılımı) ------------
+    lf = info.get("lung_fraction")
+    sf = info.get("soft_fraction")
+    if lf is not None:
+        if preferred_region == "abdomen":
+            if lf >= 0.25:
+                add(-25000, f"orta kesit akciğer ağırlıklı (lung={lf:.0%}, toraks taraması)")
+            elif lf < 0.15 and (sf is None or sf >= 0.45):
+                add(6000, f"orta kesit batın dokusu (lung={lf:.0%})")
+        else:
+            if lf >= 0.25:
+                add(12000, f"orta kesit akciğer dokusu (lung={lf:.0%})")
+            elif lf < 0.10:
+                add(-12000, f"orta kesit akciğer içermiyor (lung={lf:.0%})")
 
     # -- Kapsama --------------------------------------------------------------
     ext = info.get("extent_mm")
@@ -358,7 +476,8 @@ def score_series(info: Dict[str, Any], preferred_region: str = "abdomen",
 
 
 def rank_series(candidate_dirs: Dict[str, int], preferred_region: str = "abdomen",
-                target_thickness: Optional[float] = None, workers: int = 8) -> List[Dict[str, Any]]:
+                target_thickness: Optional[float] = None, workers: int = 8,
+                check_anatomy: bool = True) -> List[Dict[str, Any]]:
     """Adayları okuyup puanlar; en yüksek puanlıdan başlayarak sıralı liste döndürür."""
     paths = list(candidate_dirs)
     if not paths:
@@ -373,6 +492,25 @@ def rank_series(candidate_dirs: Dict[str, int], preferred_region: str = "abdomen
         row["reasons"] = reasons
         ranked.append(row)
     ranked.sort(key=lambda r: r["score"], reverse=True)
+
+    # En iyi 3 geçerli adayda hızlı 2-kesit HU anatomi kontrolü (toraks vs batın ayrımı)
+    if check_anatomy:
+        top = [r for r in ranked if r["score"] > -1e5][:3]
+        if top:
+            with ThreadPoolExecutor(max_workers=max(1, min(workers, len(top)))) as ex:
+                anat = list(ex.map(lambda r: _sample_anatomy_hu(r["path"], r.get("_z_order_asc")), top))
+            updated = False
+            for r, (lf, sf) in zip(top, anat):
+                if lf is not None:
+                    r["lung_fraction"] = lf
+                    r["soft_fraction"] = sf
+                    r["score"], r["reasons"] = score_series(r, preferred_region, target_thickness)
+                    updated = True
+            if updated:
+                ranked.sort(key=lambda r: r["score"], reverse=True)
+
+    for r in ranked:
+        r.pop("_z_order_asc", None)
     return ranked
 
 
@@ -388,7 +526,8 @@ def select_best_series_in_tree(root: str, preferred_region: str = "abdomen",
 # ── Raporlama ────────────────────────────────────────────────────────────────
 
 CSV_FIELDS = ["case_id", "patient", "timepoint", "rank", "selected", "score", "path",
-              "slice_count", "slice_thickness", "kernel", "extent_mm", "series_description",
+              "slice_count", "slice_thickness", "kernel", "window_center", "window_width",
+              "lung_fraction", "extent_mm", "series_description",
               "protocol_name", "body_part", "modality", "series_number", "series_uid",
               "reasons"]
 

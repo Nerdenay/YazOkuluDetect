@@ -12,10 +12,10 @@
 [DICOM Serileri (t0, t1)] 
          │
          ▼
-[Faz 1: Ön İşleme (preprocess.py)]
-    • 106 Serilik PACS DICOM taraması (400-850 kesitlik aksiyel hacimler)
-    • Çok katmanlı DICOM → 3D NIfTI dönüşümü (dicom2nifti + pydicom fallback)
-    • Soft-Tissue HU Windowing (WL:40, WW:150) ve 1.0 mm³ izotropik B-Spline Resampling
+[Faz 1: Ön İşleme (preprocess.py & series_selector.py)]
+    • 106 Serilik PACS DICOM taraması (DICOM başlığı + pencere + kesit anatomisi ile 2.5 mm batın serisi seçimi)
+    • Çok katmanlı DICOM → 3D int16 NIfTI dönüşümü (dicom2nifti + SimpleITK GDCM fallback; ham HU korunur)
+    • 1.0 mm³ izotropik resampling (HU pencereleme yalnızca görselleştirmede uygulanır)
          │
          ▼
 [Faz 2: 3D Multi-Organ Segmentasyon (prepare_training_data.py & inference.py)]
@@ -25,10 +25,10 @@
     • 3D Full-Resolution nnU-Net v2 derin öğrenme eğitimi (Google Colab / RunPod GPU)
          │
          ▼
-[Faz 3: Radyomik Doğrulama (radiomics_module.py)]
-    • HU yoğunluk istatistikleri ve 3D Küresellik (Sphericity Ψ) analizi
-    • Basit kistlerin (0-20 HU, yüksek küresellik) ve damarların (≥120 HU) elenmesi
-    • Güven Skoru üretimi (<0.75 olanlar için hekim onay bayrağı)
+[Faz 3: Radyomik Ön-Kategori (radiomics_module.py)]
+    • HU yoğunluk istatistikleri (Mean, Std, IQR) ve 3D Küresellik (Sphericity Ψ) analizi
+    • Kural tabanlı dansite ön-kategorisi (kistik görünümlü / solid / hiperdens / belirsiz — tanı değildir)
+    • Sabit güven skoru yok; her aday radyolog onayına gider (`needs_review=True`)
          │
          ▼
 [Faz 4: 4D Longitudinal Registration & Eşleştirme (matching_engine.py)]

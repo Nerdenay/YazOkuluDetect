@@ -30,15 +30,17 @@ def evaluate_recist(sod_baseline: float,
                     sod_followup: float,
                     sod_nadir: Optional[float] = None,
                     new_lesion_confirmed: bool = False,
-                    new_lesion_candidates: int = 0) -> Dict[str, Any]:
-    sod_baseline = float(sod_baseline or 0.0)
-    sod_followup = float(sod_followup or 0.0)
+                    new_lesion_candidates: int = 0,
+                    registration_unreliable: bool = False) -> Dict[str, Any]:
+    sod_baseline = max(0.0, float(sod_baseline or 0.0))
+    sod_followup = max(0.0, float(sod_followup or 0.0))
 
     # Nadir: önceki ölçümlerin en küçüğü (bazal dahil). Takip değerinin kendisi nadir sayılmaz.
     if sod_nadir is None:
         nadir = sod_baseline
     else:
-        nadir = min(float(sod_nadir), sod_baseline) if sod_baseline > 0 else float(sod_nadir)
+        nadir_in = max(0.0, float(sod_nadir))
+        nadir = min(nadir_in, sod_baseline) if sod_baseline > 0 else nadir_in
 
     change_bl = ((sod_followup - sod_baseline) / sod_baseline * 100.0) if sod_baseline > 0 else 0.0
     abs_from_nadir = sod_followup - nadir
@@ -85,12 +87,16 @@ def evaluate_recist(sod_baseline: float,
             reason += (f" DİKKAT: {new_lesion_candidates} aday yeni lezyon radyolog onayı "
                        f"beklemektedir; onaylanırsa karar PD olur.")
 
+    if registration_unreliable and not new_lesion_confirmed:
+        provisional = True
+        reason += " UYARI: Kayıt (registration) kalitesi düşük olduğundan eşleştirme ve karar geçicidir."
+
     return {
         "decision": decision,
         "target_response": target_decision,
         "explanation": reason,
         "provisional": provisional,
-        "decision_if_new_lesion_confirmed": "PD" if provisional else decision,
+        "decision_if_new_lesion_confirmed": "PD" if (new_lesion_candidates > 0 and not new_lesion_confirmed) else decision,
         "baseline_sod": round(sod_baseline, 2),
         "followup_sod": round(sod_followup, 2),
         "nadir_sod": round(nadir, 2),

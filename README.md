@@ -91,22 +91,19 @@ flowchart TD
         NN --> M2
     end
 
-    subgraph PHASE3 ["FAZ 3: Radyomik Doku Sınıflandırma"]
-        R1["Şekil & Yuvarlaklık (Sphericity)"]
-        R2["Doku Homojenliği (GLCM Entropi)"]
-        R3["HU Dağılımı (Malign / Benign / Vasküler)"]
-        CONF{"Güven Skoru >= 0.75?"}
-        REV["Radyolog Onay Kuyruğu (C# UI)"]
-        M2 --> R1 & R2 & R3 --> CONF
-        CONF -- "Hayır (<0.75)" --> REV
-        CONF -- "Evet" --> OK["Doğrulanmış Hedef Lezyonlar"]
+    subgraph PHASE3 ["FAZ 3: Radyomik Dansite Ön-Kategorisi"]
+        R1["Şekil & Küresellik (Sphericity Ψ)"]
+        R2["HU İstatistikleri (Mean, Std, IQR)"]
+        R3["Ön-Kategori (Kistik / Solid / Hiperdens / Belirsiz)"]
+        REV["Radyolog Onay Kuyruğu (Her Aday)"]
+        M2 --> R1 & R2 --> R3 --> REV
     end
 
     subgraph PHASE4 ["FAZ 4: 4D Longitudinal Eşleme"]
         REG["SimpleITK Rigid + B-Spline Kayıt"]
         HUNG["Hibrit Hungarian Optimizasyonu"]
         TRACK["SOD (Sum of Diameters) & Nadir Hesabı"]
-        OK --> REG --> HUNG --> TRACK
+        M2 --> REG --> HUNG --> TRACK
     end
 
     subgraph PHASE5 ["FAZ 5: Karar Destek & Raporlama"]
@@ -127,20 +124,20 @@ flowchart TD
 
 ---
 
-## 🔬 Radyomik Güvenlik Filtresi ve Sınıflandırma
+## 🔬 Radyomik Dansite Ön-Kategorisi (Tanı Değildir)
 
-Yapay zeka modellerinin kist veya damarları tümör metastazı zannetmesini önlemek amacıyla her lezyon adayı için 3 temel radyomik metrik hesaplanır:
+Her lezyon adayı (Label 8) için iki temel özellik grubu hesaplanır:
 
 1. **3D Küresellik (Sphericity $\Psi$):**
    $$\Psi = \frac{\pi^{\frac{1}{3}} (6 V)^{\frac{2}{3}}}{A}$$
-   *(Burada $V$ lezyon hacmi, $A$ ise 3D yüzey alanıdır. Kistler yüksek küreselliğe sahipken malign lezyonlar düzensiz ve infiltratiftir).*
-2. **HU Dağılım Analizi:**
-   - **Benign Basit Kist:** $0 - 20\text{ HU}$ arası, homojen iç yapı.
-   - **Malign Tümör / Metastaz:** $25 - 85\text{ HU}$ arası, kontrast tutulumu ve heterojen nekroz alanları.
-   - **Vasküler Yapı / Kalsifikasyon:** $> 120\text{ HU}$ veya negatif değerler (lipom).
-3. **Doku Entropisi (GLCM Haritası):** Nekrotik ve tümöral hücresel heterojenliğin tespiti.
+   *(SimpleITK Crofton tabanlı yüzey alanı $A$ ve hacim $V$ ile hesaplanır).*
+2. **HU İstatistikleri (Mean, Std, IQR):**
+   - **Aday: kistik görünümlü:** $\le 22\text{ HU}$, $\text{Std} < 14$, $\Psi \ge 0.78$.
+   - **Aday: solid:** $25 - 95\text{ HU}$ arası.
+   - **Aday: hiperdens (vasküler/kalsifik olabilir):** $\ge 120\text{ HU}$.
+   - **Aday: belirsiz dansite:** diğer değerler.
 
-> ⚠️ **Hekim Güvenlik Kilidi:** Sistem güven skoru $\%75$'in altındaki tüm lezyonları otomatik olarak C# WPF arayüzündeki **Radyolog İnceleme Paneline** aktarır. Hekim onayı olmadan bu lezyonlar hedef değerlendirmeye dahil edilmez.
+> ⚠️ **Hekim Güvenlik Kilidi:** Bu eşikler doğrulanmamıştır ve kontrast fazı hesaba katılmaz; **tanı yerine geçmez**. Sabit güven skoru üretilmez, her aday `needs_review=True` olarak radyolog incelemesine gider.
 
 ---
 

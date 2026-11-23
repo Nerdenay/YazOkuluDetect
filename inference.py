@@ -110,14 +110,28 @@ def run_segmentation_inference(
             for ext in [".nii.gz", ".nii"]:
                 if truncated_output.endswith(ext):
                     truncated_output = truncated_output[:-len(ext)]
+                    break
 
-            predictor.predict_from_files(
-                [[input_nifti_path]],
-                [truncated_output],
-                save_probabilities=False
-            )
+            # Windows + uvicorn altında nnU-Net'in çok süreçli (spawn) ön işleme/dışa aktarımı
+            # takılabiliyor; tek vaka için sıralı sürüm hem güvenli hem yeterince hızlı.
+            if hasattr(predictor, "predict_from_files_sequential"):
+                predictor.predict_from_files_sequential(
+                    [[input_nifti_path]], [truncated_output],
+                    save_probabilities=False, overwrite=True)
+            else:
+                predictor.predict_from_files(
+                    [[input_nifti_path]], [truncated_output],
+                    save_probabilities=False,
+                    num_processes_preprocessing=1,
+                    num_processes_segmentation_export=1)
 
-            if os.path.exists(output_mask_path) and os.path.getsize(output_mask_path) > 1000:
+            # nnU-Net dataset.json'daki file_ending (.nii.gz) ile kaydeder; hedef .nii ise hizala
+            alt_gz = truncated_output + ".nii.gz"
+            if not os.path.exists(output_mask_path) and os.path.exists(alt_gz):
+                sitk.WriteImage(sitk.ReadImage(alt_gz), output_mask_path)
+                os.remove(alt_gz)
+
+            if os.path.exists(output_mask_path) and os.path.getsize(output_mask_path) > 100:
                 print(f"[SUCCESS] Gerçek nnU-Net segmentasyonu tamamlandı: {output_mask_path}")
                 is_mock = False
             else:

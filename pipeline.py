@@ -209,13 +209,15 @@ def run_full_pipeline(baseline_dicom_dir: str, followup_dicom_dir: str,
     sod_fu = recist_data["sod_followup"]
     n_cand = recist_data.get("new_lesion_candidates", 0)
 
+    reg_unreliable = longitudinal_result.get("registration_qc", {}).get("reliable") is False
     rd = evaluate_recist(sod_bl, sod_fu, sod_nadir=sod_nadir,
                          new_lesion_confirmed=new_lesion_confirmed,
-                         new_lesion_candidates=n_cand)
-    if longitudinal_result.get("registration_qc", {}).get("reliable") is False:
-        rd["explanation"] += " UYARI: Kayıt kalitesi düşük; eşleştirme sonuçları güvenilmez olabilir."
+                         new_lesion_candidates=n_cand,
+                         registration_unreliable=reg_unreliable)
     rd["requires_radiologist_review"] = bool(
-        longitudinal_result.get("requires_radiologist_review") or rd["provisional"])
+        longitudinal_result.get("requires_radiologist_review")
+        or results["radiomics"]["requires_radiologist_review"]
+        or rd["provisional"])
     results["recist_decision"] = rd
     decision = rd["decision"]
     change_pct = rd["change_from_baseline_pct"]

@@ -30,6 +30,7 @@ import json
 import subprocess
 import sys
 import shutil
+import unicodedata
 from pathlib import Path
 from datetime import datetime
 import numpy as np
@@ -71,7 +72,7 @@ def is_drive_connected(target_path: str = "/content/drive/MyDrive") -> bool:
 
 # ── Sistem modüllerini import et ─────────────────────────────────────────────
 try:
-    from preprocess import convert_dicom_to_nifti
+    from preprocess import convert_dicom_to_nifti, ensure_int16_ct_file
 except ImportError as e:
     print(f"[HATA] preprocess.py bulunamadı: {e}")
     sys.exit(1)
@@ -104,14 +105,54 @@ ORGAN_LABEL_MAP = {
 }
 
 
+# ── Kalıcı hasta numaralandırması ────────────────────────────────────────────
+
+def _nfc(name: str) -> str:
+    """Google Drive klasör adlarını NFD (İ = I + U+0307) döndürebilir; anahtar her zaman NFC."""
+    return unicodedata.normalize("NFC", name)
+
+
+def load_patient_ids(map_path: Path, patient_names: list) -> dict:
+    """
+    Hasta klasörü -> sabit numara eşlemesi. Dosya yoksa mevcut sıralamadan üretilir (eski
+    çalıştırmalarla AYNI numaralar). Sonradan eklenen hastalar en büyük numaranın sonuna
+    eklenir; böylece yeni bir klasör eklenince hasta_005 başka bir kişiye kaymaz ve
+    doktorun etiketlediği dosyalar yanlış hastaya bağlanmaz.
+    """
+    mapping = {}
+    try:
+        with open(map_path, "r", encoding="utf-8") as f:
+            mapping = {_nfc(k): int(v) for k, v in json.load(f).items()}
+    except (OSError, ValueError):
+        mapping = {}
+    if not mapping:
+        mapping = {_nfc(n): i for i, n in enumerate(patient_names, 1)}
+    else:
+        nxt = max(mapping.values(), default=0) + 1
+        for n in patient_names:
+            if _nfc(n) not in mapping:
+                print(f"[INFO] Yeni hasta klasörü: {n} -> hasta_{nxt:03d}")
+                mapping[_nfc(n)] = nxt
+                nxt += 1
+    try:
+        map_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(map_path, "w", encoding="utf-8") as f:
+            json.dump(dict(sorted(mapping.items(), key=lambda kv: kv[1])), f, indent=2, ensure_ascii=False)
+    except OSError as e:
+        print(f"[UYARI] Hasta numara eşlemesi kaydedilemedi: {e}")
+    return mapping
+
+
 # ── Seri keşfi ───────────────────────────────────────────────────────────────
 
 def find_dicom_series_with_timepoints(root_dir: str, preferred_region: str = "abdomen",
                                       target_thickness: float = None,
-                                      series_override: dict = None) -> list:
+                                      series_override: dict = None,
+                                      patient_ids: dict = None) -> list:
     """
     Her hasta/zaman noktası için DICOM başlıklarına göre sıralı aday serileri bulur.
     item["path"] en iyi adaydır; item["candidates"] puan sırasına göre tüm geçerli adaylardır.
+    patient_ids: {NFC klasör adı: numara}; verilmezse sıralama sırası kullanılır.
     """
     root = Path(root_dir)
     series_override = series_override or {}
@@ -120,7 +161,8 @@ def find_dicom_series_with_timepoints(root_dir: str, preferred_region: str = "ab
     patients = [p for p in sorted(root.iterdir()) if p.is_dir() and not p.name.startswith(('.', '_'))]
     print(f"[INFO] Taranacak ana hasta klasörü sayısı: {len(patients)}")
 
-    for p_idx, patient_dir in enumerate(patients, 1):
+    for order_idx, patient_dir in enumerate(patients, 1):
+        p_idx = (patient_ids or {}).get(_nfc(patient_dir.name), order_idx)
         candidate_dirs = find_candidate_dirs(str(patient_dir))
         if not candidate_dirs:
             print(f"  ⚠️  {patient_dir.name} -> Geçerli DICOM serisi bulunamadı.")
@@ -178,11 +220,17 @@ def selection_rows(items: list) -> list:
     return rows
 
 
+def _patient_names(dicom_root: str) -> list:
+    return [p.name for p in sorted(Path(dicom_root).iterdir())
+            if p.is_dir() and not p.name.startswith(('.', '_'))]
+
+
 def list_series_only(dicom_root: str, output_dir: str, preferred_region: str = "abdomen",
                      target_thickness: float = None, series_override: dict = None) -> str:
-    """Hiçbir dosya üretmeden seri seçimini gösterir ve CSV raporu yazar."""
+    """Hiçbir NIfTI üretmeden seri seçimini gösterir ve CSV raporu yazar."""
+    ids = load_patient_ids(Path(output_dir) / "patient_id_map.json", _patient_names(dicom_root))
     items = find_dicom_series_with_timepoints(dicom_root, preferred_region, target_thickness,
-                                              series_override)
+                                              series_override, patient_ids=ids)
     csv_path = str(Path(output_dir) / "series_selection_report.csv")
     write_selection_csv(selection_rows(items), csv_path)
     print(f"[INFO] Tüm adaylar ve puan gerekçeleri: {csv_path}")
@@ -192,14 +240,23 @@ def list_series_only(dicom_root: str, output_dir: str, preferred_region: str = "
 
 # ── TotalSegmentator ─────────────────────────────────────────────────────────
 
+def _ts_outputs_complete(ts_output_dir: str) -> bool:
+    """Tüm beklenen abdominal ROI NIfTI dosyaları mevcut ve boş değilse True."""
+    ts_path = Path(ts_output_dir)
+    for roi in ABDOMINAL_ROIS:
+        p = ts_path / f"{roi}.nii.gz"
+        if not (p.is_file() and p.stat().st_size > 100):
+            return False
+    return True
+
+
 def run_totalsegmentator(nifti_path: str, ts_output_dir: str, fast: bool = True) -> bool:
     os.environ["TOTALSEG_DISABLE_MP"] = "1"
     os.environ["nnUNet_def_n_proc"] = "1"
 
     Path(ts_output_dir).mkdir(parents=True, exist_ok=True)
-    last_organ_file = Path(ts_output_dir) / "aorta.nii.gz"
 
-    if last_organ_file.exists() and last_organ_file.stat().st_size > 1000:
+    if _ts_outputs_complete(ts_output_dir):
         print("    [TotalSegmentator] ✅ Önceden üretilmiş batın maskeleri tam, atlanıyor.")
         return True
 
@@ -233,7 +290,7 @@ def run_totalsegmentator(nifti_path: str, ts_output_dir: str, fast: bool = True)
             timeout=1200
         )
         ts_elapsed = int((datetime.now() - ts_start).total_seconds())
-        if last_organ_file.exists() and last_organ_file.stat().st_size > 1000:
+        if res.returncode == 0 and _ts_outputs_complete(ts_output_dir):
             print(f"    [TotalSegmentator] ✅ Organ segmentasyonları tamamlandı ({ts_elapsed} sn).")
             return True
         else:
@@ -354,12 +411,101 @@ def _remove_case_outputs(images_tr: str, labels_tr: str, case_id: str) -> None:
             pass
 
 
+def _label_has_lesion(label_path, lesion_label: int = 8) -> bool:
+    try:
+        arr = sitk.GetArrayViewFromImage(sitk.ReadImage(str(label_path)))
+        return bool(np.any(arr == lesion_label))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _backup_case_outputs(images_tr: str, labels_tr: str, case_id: str, backup_root: Path) -> dict:
+    """
+    Bayat vaka çıktısını SİLMEZ, yedek klasörüne taşır. Etikette Label 8 (doktorun çizdiği lezyon)
+    varsa ikili lezyon maskesini ayrıca recovered_lesions/{case_id}.nii.gz olarak kaydeder;
+    gerekirse --manual_lesions_dir ile yeniden kullanılabilir (geometri kontrolü yanlış seriye
+    ait maskeyi reddeder).
+    """
+    info = {"backed_up": False, "has_lesion": False, "dir": None}
+    img = Path(images_tr) / f"{case_id}_0000.nii.gz"
+    lbl = Path(labels_tr) / f"{case_id}.nii.gz"
+    if not img.exists() and not lbl.exists():
+        return info
+    dst = backup_root / case_id
+    dst.mkdir(parents=True, exist_ok=True)
+    if lbl.exists() and _label_has_lesion(lbl):
+        info["has_lesion"] = True
+        rec = backup_root / "recovered_lesions"
+        rec.mkdir(parents=True, exist_ok=True)
+        lab = sitk.ReadImage(str(lbl))
+        les = sitk.Cast(lab == 8, sitk.sitkUInt8)
+        sitk.WriteImage(les, str(rec / f"{case_id}.nii.gz"))
+    for p in (img, lbl):
+        if p.exists():
+            try:
+                shutil.move(str(p), str(dst / p.name))
+            except OSError as e:
+                print(f"    [UYARI] Yedekleme başarısız ({p.name}): {e}")
+                return info
+    info.update(backed_up=True, dir=str(dst))
+    return info
+
+
+def _try_adopt_existing(case_id: str, item: dict, images_tr: str, labels_tr: str):
+    """
+    Manifest'i olmayan (eski sürümle üretilmiş) bir çıktı, yeni seçicinin en iyi adayıyla AYNI
+    seriden üretilmişse onu kabul eder: yeniden işlenmez ve doktorun bu dosyaya çizdiği
+    etiketler korunur. Eşleşme: kesit sayısı en iyi adaya uyuyor ve başka hiçbir aday aynı
+    kesit sayısına sahip değil (ör. aynı sayıda kesitli kemik kernel serisi -> belirsiz, kabul yok).
+    Organ hacmi QC'sinden geçmesi de gerekir. Dönüş: (kabul edildi mi, qc, z_slices)
+    """
+    img = Path(images_tr) / f"{case_id}_0000.nii.gz"
+    lbl = Path(labels_tr) / f"{case_id}.nii.gz"
+    if not (img.is_file() and lbl.is_file()):
+        return False, None, None
+    try:
+        reader = sitk.ImageFileReader()
+        reader.SetFileName(str(img))
+        reader.ReadImageInformation()
+        nz = int(reader.GetSize()[2])
+    except Exception:  # noqa: BLE001
+        return False, None, None
+
+    def close(a, b):
+        return abs(a - b) <= max(3, 0.03 * b)
+
+    cands = item["candidates"]
+    if not cands or not close(nz, int(cands[0]["slice_count"])):
+        return False, None, nz
+    if any(close(nz, int(c["slice_count"])) for c in cands[1:]):
+        return False, None, nz          # belirsiz: aynı kesit sayılı başka seri var
+    try:
+        lab_img = sitk.ReadImage(str(lbl))
+        arr = sitk.GetArrayViewFromImage(lab_img)
+        sp = lab_img.GetSpacing()
+        vox_ml = sp[0] * sp[1] * sp[2] / 1000.0
+        vols = {n: float(np.count_nonzero(arr == l)) * vox_ml
+                for n, l in (("liver", 1), ("spleen", 2), ("kidney", 3), ("pancreas", 4))}
+        edge = bool((arr[0] == 1).any() or (arr[-1] == 1).any())
+    except Exception:  # noqa: BLE001
+        return False, None, nz
+    qc = organ_qc(vols, edge)
+    return bool(qc["ok"]), qc, nz
+
+
+def _count_training_files(images_tr: str, labels_tr: str):
+    imgs = sorted(f[:-len("_0000.nii.gz")] for f in os.listdir(images_tr) if f.endswith("_0000.nii.gz"))
+    missing = [c for c in imgs if not os.path.exists(os.path.join(labels_tr, f"{c}.nii.gz"))]
+    return imgs, missing
+
+
 def _is_valid_resume(case_id, item, manifest, images_tr, labels_tr, max_attempts, trust_existing) -> bool:
     final_img = Path(images_tr) / f"{case_id}_0000.nii.gz"
     final_lbl = Path(labels_tr) / f"{case_id}.nii.gz"
     try:
+        # Görüntü ve etiket boş/kesik olmamalı (sıkıştırılmış NIfTI başlığı > 100 bayttır)
         files_ok = (final_img.is_file() and final_lbl.is_file()
-                    and final_img.stat().st_size > 1000 and final_lbl.stat().st_size > 1000)
+                    and final_img.stat().st_size > 100 and final_lbl.stat().st_size > 100)
     except OSError:
         files_ok = False
     if not files_ok:
@@ -380,11 +526,12 @@ def _make_ts_input(nifti_out: str, tmp_dir: Path, tag: str):
         orig_shape = full_nii.shape
         if orig_shape[2] > 520:
             print(f"    [RAM Koruması] 🛡️ Kesit sayısı yüksek ({orig_shape[2]}). TotalSegmentator için z seyreltiliyor...")
-            throttled_data = full_nii.get_fdata()[:, :, ::2]
+            # dataobj dilimlemesi tüm hacmi float64 olarak RAM'e açmaz (~8x daha az bellek)
+            throttled_data = np.asarray(full_nii.dataobj[:, :, ::2], dtype=np.int16)
             new_affine = full_nii.affine.copy()
             new_affine[:3, 2] *= 2.0  # Z spacing'i 2 katına çıkar
             tmp_path = str(tmp_dir / f"{tag}_throttled.nii.gz")
-            nib.save(nib.Nifti1Image(throttled_data.astype(np.int16), new_affine), tmp_path)
+            nib.save(nib.Nifti1Image(throttled_data, new_affine), tmp_path)
             del throttled_data
             force_ram_cleanup()
             return tmp_path, tmp_path
@@ -459,6 +606,8 @@ def _attempt_series(case_id, cand, dirs, fast_mode, manual_lesions_dir, item) ->
           f"Lezyon: {stats['lesion_voxels']:,} vx)")
     if att["qc"]["ok"]:
         print("    [QC] ✅ Organ hacimleri anatomik olarak makul.")
+        for note in att["qc"].get("notes", []):
+            print(f"    [QC not] ℹ️ {note}")
     else:
         for w in att["qc"]["warnings"]:
             print(f"    [QC] ⚠️ {w}")
@@ -469,7 +618,7 @@ def _write_qc_csv(manifest: dict, csv_path: Path) -> None:
     import csv
     fields = ["case_id", "status", "qc_ok", "source", "series_description", "slice_thickness",
               "kernel", "slice_count", "score", "liver_ml", "spleen_ml", "kidney_ml",
-              "pancreas_ml", "attempts", "warnings"]
+              "pancreas_ml", "attempts", "warnings", "notes"]
     with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
@@ -483,7 +632,9 @@ def _write_qc_csv(manifest: dict, csv_path: Path) -> None:
                 "slice_count": e.get("slice_count"), "score": e.get("score"),
                 "liver_ml": vol.get("liver"), "spleen_ml": vol.get("spleen"),
                 "kidney_ml": vol.get("kidney"), "pancreas_ml": vol.get("pancreas"),
-                "attempts": e.get("attempts"), "warnings": " ; ".join((e.get("qc") or {}).get("warnings", [])),
+                "attempts": e.get("attempts"),
+                "warnings": " ; ".join((e.get("qc") or {}).get("warnings", [])),
+                "notes": " ; ".join((e.get("qc") or {}).get("notes", [])),
             })
 
 
@@ -544,8 +695,11 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
     print(f"  QC / Yedek Seri    : en fazla {max_series_attempts} aday, strict_qc={strict_qc}")
     print(f"  Nihai Hedef        : {nnunet_paths['dataset_dir']}\n{'='*65}\n")
 
-    series_list = find_dicom_series_with_timepoints(dicom_root, preferred_region, tt, series_override)
+    patient_ids = load_patient_ids(output_path / "patient_id_map.json", _patient_names(dicom_root))
+    series_list = find_dicom_series_with_timepoints(dicom_root, preferred_region, tt, series_override,
+                                                    patient_ids=patient_ids)
     write_selection_csv(selection_rows(series_list), str(output_path / "series_selection_report.csv"))
+    backup_root = output_path / f"stale_backup_{start_time.strftime('%Y%m%d_%H%M%S')}"
     results = []
 
     for idx, item in enumerate(series_list, 1):
@@ -567,10 +721,43 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
                             "patient_idx": item["patient_idx"], "qc_ok": (e.get("qc") or {}).get("ok")})
             continue
 
-        # Bayat/doğrulanamayan çıktı varsa sil (yanlış seriden üretilmiş olabilir)
-        if (Path(images_tr) / f"{case_id}_0000.nii.gz").exists() or (Path(labels_tr) / f"{case_id}.nii.gz").exists():
-            print(f"    [BAYAT] ♻️ {case_id}: önceki çıktının kaynak serisi doğrulanamadı; yeniden üretiliyor.")
-            _remove_case_outputs(images_tr, labels_tr, case_id)
+        # Eski sürümle üretilmiş (manifest'siz) çıktı mevcutsa: önce doğru seriye ait olup olmadığını
+        # kontrol et (kabul edilirse doktorun çizdiği Label 8 korunur); değilse SİLMEDEN yedekle.
+        existing_img = Path(images_tr) / f"{case_id}_0000.nii.gz"
+        existing_lbl = Path(labels_tr) / f"{case_id}.nii.gz"
+        if existing_img.exists() or existing_lbl.exists():
+            adopted, adopt_qc, adopt_nz = _try_adopt_existing(case_id, item, images_tr, labels_tr)
+            if adopted:
+                ensure_int16_ct_file(str(existing_img))
+                top_cand = item["candidates"][0]
+                if qc_previews and not (previews_dir / f"{case_id}.png").exists():
+                    try:
+                        save_qc_preview(str(existing_img), str(existing_lbl), str(previews_dir / f"{case_id}.png"),
+                                        title=f"{case_id} | {top_cand.get('series_description') or '-'} | "
+                                              f"{top_cand.get('slice_thickness')} mm | QC OK (korundu)")
+                    except Exception as pv_err:  # noqa: BLE001
+                        print(f"    [QC] önizleme üretilemedi: {pv_err}")
+                manifest[case_id] = {
+                    "selector_version": SELECTOR_VERSION, "source": top_cand["path"],
+                    "series_uid": top_cand.get("series_uid"), "series_description": top_cand.get("series_description"),
+                    "slice_thickness": top_cand.get("slice_thickness"), "kernel": top_cand.get("kernel"),
+                    "slice_count": adopt_nz, "score": top_cand.get("score"),
+                    "qc": adopt_qc, "status": "OK", "attempts": 0, "adopted": True,
+                    "processed_at": datetime.now().isoformat(timespec="seconds"),
+                }
+                _save_manifest(manifest_path, manifest)
+                print(f"    [KORUNDU] ✅ {case_id}: mevcut çıktı en iyi adayla ({adopt_nz} kesit) eşleşiyor ve QC geçti; "
+                      "mevcut etiketler korundu.\n")
+                results.append({"id": case_id, "status": "TAMAMLANDI", "source": top_cand["path"],
+                                "patient_idx": item["patient_idx"], "qc_ok": True,
+                                "has_lesion": _label_has_lesion(existing_lbl)})
+                continue
+
+            print(f"    [BAYAT] ♻️ {case_id}: önceki çıktının kaynak serisi doğrulanamadı; yedeklenip yeniden üretiliyor.")
+            binfo = _backup_case_outputs(images_tr, labels_tr, case_id, backup_root)
+            if binfo["has_lesion"]:
+                print(f"    [UYARI] ⚠️ {case_id} eski etiketinde Label 8 (lezyon) bulundu! "
+                      f"Silinmedi; yedek: {backup_root / 'recovered_lesions' / (case_id + '.nii.gz')}")
             manifest.pop(case_id, None)
 
         case_start = datetime.now()
@@ -680,6 +867,11 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
             num_training_cases=ok_count,
             labels=labels_dict
         )
+        tr_imgs, tr_missing = _count_training_files(images_tr, labels_tr)
+        if tr_missing:
+            print(f"[UYARI] ⚠️ imagesTr içinde etiketsiz görüntü bulundu: {tr_missing}")
+        if len(tr_imgs) != ok_count:
+            print(f"[UYARI] ⚠️ imagesTr sayısı ({len(tr_imgs)}) ile dataset.json ({ok_count}) farklı; eski artık dosyaları kontrol edin.")
         _write_qc_csv(manifest, output_path / "qc_report.csv")
 
         elapsed = int((datetime.now() - start_time).total_seconds())

@@ -18,13 +18,21 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 QC_LIVER_MIN_ML = 600.0
-QC_LIVER_MAX_ML = 3500.0
-QC_KIDNEY_MIN_ML = 100.0   # iki böbreğin toplamı (normal ~250-400 mL)
+# Onkoloji kohortunda yaygın metastazlı hepatomegali 4-5 L olabilir; üst sınır geniş tutulur.
+QC_LIVER_MAX_ML = 5000.0
+QC_KIDNEY_MIN_ML = 100.0   # iki böbreğin toplamı (normal ~250-400 mL; tek böbrekte ~150-250)
 
 
 def organ_qc(volumes_ml: Dict[str, float], liver_touches_edge: bool = False) -> Dict[str, Any]:
-    """Organ hacimlerinden QC sonucu üretir. score: yüksek = daha güvenilir."""
+    """
+    Organ hacimlerinden QC sonucu üretir. score: yüksek = daha güvenilir.
+    ok yalnızca hacim kriterlerine bağlıdır. "Karaciğer FOV kenarına dayanıyor" YUMUŞAK
+    uyarıdır (notes): doğru 2.5 mm batın serileri de diyafram kubbesinden başlayabilir;
+    bu uyarı tek başına yedek seriye geçirmemelidir (yoksa 2.5 mm yerine ince seri seçilebilir).
+    Toraks serisi zaten böbrek hacmi kriterine takılır.
+    """
     warnings = []
+    notes = []
     score = 0
     liver = float(volumes_ml.get("liver", 0.0))
     kidney = float(volumes_ml.get("kidney", 0.0))
@@ -44,7 +52,7 @@ def organ_qc(volumes_ml: Dict[str, float], liver_touches_edge: bool = False) -> 
         score += 2
 
     if liver_touches_edge:
-        warnings.append("karaciğer görüntünün ilk/son kesitine dayanıyor (FOV organı kesmiş olabilir)")
+        notes.append("karaciğer görüntünün ilk/son kesitine dayanıyor (FOV organı kesmiş olabilir)")
     else:
         score += 1
 
@@ -52,6 +60,7 @@ def organ_qc(volumes_ml: Dict[str, float], liver_touches_edge: bool = False) -> 
         "ok": not warnings,
         "score": score,
         "warnings": warnings,
+        "notes": notes,
         "volumes_ml": {k: round(float(v), 1) for k, v in volumes_ml.items()},
     }
 

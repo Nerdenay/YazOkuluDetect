@@ -30,4 +30,6 @@ typing-inspection==0.4.2
 typing_extensions==4.16.0
 uvicorn==0.52.1
 totalsegmentator>=2.1.0
+nnunetv2>=2.5
+# torch: CUDA sürümünüze uygun paketi https://pytorch.org adresinden kurun
 google-generativeai>=0.8.0

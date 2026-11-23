@@ -81,12 +81,92 @@ def test_qc_fallback_manifest_resume_and_stale(tmp_path, monkeypatch):
     ptd.process_all_patients(str(root), str(out), include_unlabeled=True, max_series_attempts=2)
     assert calls == []
 
-    # Eski sürüm çıktı (manifest yok) -> bayat sayılır ve yeniden üretilir
+    # Eski sürüm çıktı (manifest yok, kesit sayısı farklı/belirsiz) -> yedeklenip yeniden üretilir
     os.remove(out / "series_manifest.json")
     ptd.process_all_patients(str(root), str(out), include_unlabeled=True, max_series_attempts=2)
     assert calls == ["BAD1", "GOOD"] or calls == ["GOOD", "BAD1"] or set(calls) == {"BAD1", "GOOD"}
     manifest = json.load(open(out / "series_manifest.json", encoding="utf-8"))
     assert manifest["hasta_001_t0"]["source"].endswith("GOOD")
+    # Silinmedi, stale_backup_* altına yedeklendi
+    backups = list(out.glob("stale_backup_*"))
+    assert len(backups) == 1 and (backups[0] / "hasta_001_t0" / "hasta_001_t0.nii.gz").exists()
+
+
+def test_adopt_preserves_matching_series_and_doctor_lesion_label(tmp_path, monkeypatch):
+    """hasta_019_t0 senaryosu: manifest yok ama eski çıktı doğru seriden ve QC'den geçiyor -> korunur!"""
+    root = tmp_path / "dicom"
+    base = root / "DEMET TOPCU" / "T0" / "DICOM" / "0000B262"
+    write_fake_series(str(base / "THIN"), n_files=80, thickness=0.625, kernel="B70f")
+    write_fake_series(str(base / "ABD"), n_files=40, thickness=2.5, kernel="B31f", desc="Abdomen")
+
+    out = tmp_path / "out"
+    raw = out / "nnUNet_raw" / "Dataset001_AbdominalTumor"
+    (raw / "imagesTr").mkdir(parents=True)
+    (raw / "labelsTr").mkdir(parents=True)
+
+    # Eski çalıştırmadan kalan float64 (DOUBLE) BT + doktorun çizdiği Label 8
+    ct_f64 = sitk.GetImageFromArray(np.full((40, 60, 60), 40.0, dtype=np.float64))
+    ct_f64.SetSpacing(SP)
+    img_path = raw / "imagesTr" / "hasta_001_t0_0000.nii.gz"
+    sitk.WriteImage(ct_f64, str(img_path))
+
+    lbl = np.zeros((40, 60, 60), dtype=np.uint8)
+    lbl[10:30, 10:30, 10:30] = 1
+    lbl[10:20, 40:50, 10:20] = 3
+    lbl[15:18, 15:18, 15:18] = 8  # Doktorun çizdiği lezyon!
+    lbl_path = raw / "labelsTr" / "hasta_001_t0.nii.gz"
+    write_label(lbl_path, lbl, SP)
+
+    calls = []
+    monkeypatch.setattr(ptd, "convert_dicom_to_nifti", _fake_convert(calls))
+    monkeypatch.setattr(ptd, "run_totalsegmentator", _fake_totalseg)
+
+    ptd.process_all_patients(str(root), str(out), include_unlabeled=True)
+    assert calls == []  # yeniden işlenmedi!
+    # float64 -> int16 yerinde dönüştürüldü
+    assert sitk.ReadImage(str(img_path)).GetPixelID() == sitk.sitkInt16
+    # Doktorun çizdiği Label 8 korundu!
+    assert (sitk.GetArrayFromImage(sitk.ReadImage(str(lbl_path))) == 8).sum() == 27
+    m = json.load(open(out / "series_manifest.json", encoding="utf-8"))
+    assert m["hasta_001_t0"]["adopted"] is True
+
+
+def test_stale_backup_recovers_label8_before_regenerating(tmp_path, monkeypatch):
+    """Yanlış seriye çizilmiş Label 8 bile kalıcı silinmez; recovered_lesions'a çıkarılır."""
+    root = tmp_path / "dicom"
+    base = root / "HASTA" / "T0" / "DICOM" / "0000B262"
+    write_fake_series(str(base / "GOOD"), n_files=30, thickness=2.5, kernel="B31f")
+    out = tmp_path / "out"
+    raw = out / "nnUNet_raw" / "Dataset001_AbdominalTumor"
+    (raw / "imagesTr").mkdir(parents=True)
+    (raw / "labelsTr").mkdir(parents=True)
+
+    # Eski dosya 99 kesitli yanlış seri, içinde Label 8 var
+    ct = sitk.GetImageFromArray(np.full((99, 20, 20), 40, dtype=np.int16))
+    ct.SetSpacing(SP)
+    sitk.WriteImage(ct, str(raw / "imagesTr" / "hasta_001_t0_0000.nii.gz"))
+    lbl = np.zeros((99, 20, 20), dtype=np.uint8)
+    lbl[5:8, 5:8, 5:8] = 8
+    write_label(raw / "labelsTr" / "hasta_001_t0.nii.gz", lbl, SP)
+
+    monkeypatch.setattr(ptd, "convert_dicom_to_nifti", _fake_convert([]))
+    monkeypatch.setattr(ptd, "run_totalsegmentator", _fake_totalseg)
+    ptd.process_all_patients(str(root), str(out), include_unlabeled=True)
+
+    rec = list(out.glob("stale_backup_*/recovered_lesions/hasta_001_t0.nii.gz"))
+    assert len(rec) == 1
+    assert (sitk.GetArrayFromImage(sitk.ReadImage(str(rec[0]))) > 0).sum() == 27
+
+
+def test_patient_id_map_stays_stable_when_new_patient_added(tmp_path):
+    m = tmp_path / "patient_id_map.json"
+    ids1 = ptd.load_patient_ids(m, ["AHMET ARI", "ZEYNEP KAYA"])
+    assert ids1["AHMET ARI"] == 1 and ids1["ZEYNEP KAYA"] == 2
+    # Alfabetik araya yeni hasta + NFD Türkçe karakterle mevcut hasta
+    ids2 = ptd.load_patient_ids(m, ["AHMET ARI", "BERK CAN", "ZEYNEP KAYA"])
+    assert ids2["AHMET ARI"] == 1
+    assert ids2["ZEYNEP KAYA"] == 2
+    assert ids2["BERK CAN"] == 3
 
 
 def test_strict_qc_rejects_when_no_candidate_passes(tmp_path, monkeypatch):

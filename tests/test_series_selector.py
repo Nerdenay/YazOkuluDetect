@@ -83,3 +83,63 @@ def test_detect_timepoint():
 def test_selector_version_is_int():
     assert isinstance(SELECTOR_VERSION, int)
 
+
+def test_window_center_width_penalizes_bone_and_lung_windows():
+    soft = _info(window_center=40.0, window_width=400.0)
+    bone = _info(window_center=400.0, window_width=1800.0)
+    lung = _info(window_center=-600.0, window_width=1500.0)
+    assert score_series(soft)[0] > score_series(bone)[0]
+    assert score_series(soft)[0] > score_series(lung)[0]
+
+
+def test_pixel_anatomy_distinguishes_thorax_from_abdomen_without_headers(tmp_path):
+    """Başlıklar tamamen boş, aynı 2.5 mm kalınlıkta ve toraks daha çok kesitli olsa bile batın seçilir."""
+    import numpy as np
+    from pydicom.dataset import FileDataset, FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, CTImageStorage, generate_uid
+
+    def write_ct_slices(folder, mode, n_slices):
+        os.makedirs(folder, exist_ok=True)
+        uid = generate_uid()
+        yy, xx = np.ogrid[:256, :256]
+        torso = ((yy - 128) ** 2 + (xx - 128) ** 2) <= 90 ** 2
+        img_hu = np.full((256, 256), -1000, dtype=np.int16)
+        img_hu[torso] = 50  # yumuşak doku
+        if mode == "thorax":
+            left_lung = ((yy - 128) ** 2 + (xx - 96) ** 2) <= 44 ** 2
+            right_lung = ((yy - 128) ** 2 + (xx - 160) ** 2) <= 44 ** 2
+            img_hu[left_lung | right_lung] = -750  # akciğer parankimi
+        for i in range(n_slices):
+            meta = FileMetaDataset()
+            meta.MediaStorageSOPClassUID = CTImageStorage
+            meta.MediaStorageSOPInstanceUID = generate_uid()
+            meta.TransferSyntaxUID = ExplicitVRLittleEndian
+            p = os.path.join(folder, f"{i:04d}")
+            ds = FileDataset(p, {}, file_meta=meta, preamble=b"\0" * 128)
+            ds.Modality = "CT"
+            ds.SliceThickness = 2.5
+            ds.Rows, ds.Columns = 256, 256
+            ds.BitsAllocated = 16
+            ds.BitsStored = 16
+            ds.HighBit = 15
+            ds.PixelRepresentation = 1
+            ds.SamplesPerPixel = 1
+            ds.PhotometricInterpretation = "MONOCHROME2"
+            ds.RescaleSlope = 1
+            ds.RescaleIntercept = 0
+            ds.PixelSpacing = [1.0, 1.0]
+            ds.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+            ds.ImagePositionPatient = [0.0, 0.0, float(i) * 2.5]
+            ds.SeriesInstanceUID = uid
+            ds.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
+            ds.PixelData = img_hu.tobytes()
+            ds.save_as(p, enforce_file_format=True)
+
+    root = tmp_path / "study"
+    write_ct_slices(str(root / "0000FDB0"), "thorax", n_slices=40)
+    write_ct_slices(str(root / "00004D83"), "abdomen", n_slices=20)
+    ranked = rank_series(find_candidate_dirs(str(root)), preferred_region="abdomen")
+    assert os.path.basename(ranked[0]["path"]) == "00004D83"
+    assert ranked[0]["lung_fraction"] < 0.10
+    assert ranked[1]["lung_fraction"] > 0.30
+

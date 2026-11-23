@@ -23,6 +23,37 @@ except ImportError:
     dicom2nifti = None
 
 
+def _to_int16_ct(image: sitk.Image) -> sitk.Image:
+    """
+    BT görüntüsünü int16'ya çevirir (HU değerleri tam sayıdır; int16 aralığı yeterlidir).
+    dicom2nifti / pydicom modality LUT bazı serilerde float64 üretir: dosya ~4 kat büyür,
+    ITK-SNAP "Possible Loss of Precision (DOUBLE)" uyarısı verir ve Colab RAM'i zorlanır.
+    """
+    if image.GetNumberOfComponentsPerPixel() != 1 or image.GetPixelID() == sitk.sitkInt16:
+        return image
+    arr = sitk.GetArrayViewFromImage(image)
+    out = np.empty(arr.shape, dtype=np.int16)
+    if arr.ndim == 3:
+        for z in range(arr.shape[0]):           # dilim dilim: float64 geçici kopya oluşmaz
+            out[z] = np.clip(np.rint(arr[z]), -32768, 32767)
+    else:
+        out[...] = np.clip(np.rint(arr), -32768, 32767)
+    res = sitk.GetImageFromArray(out)
+    res.CopyInformation(image)
+    return res
+
+
+def ensure_int16_ct_file(path: str) -> bool:
+    """NIfTI BT dosyası int16 değilse yerinde int16'ya çevirir. Değişiklik yaptıysa True."""
+    img = sitk.ReadImage(path)
+    if img.GetNumberOfComponentsPerPixel() != 1 or img.GetPixelID() == sitk.sitkInt16:
+        return False
+    orig = img.GetPixelIDTypeAsString()
+    sitk.WriteImage(_to_int16_ct(img), path)
+    print(f"[INFO] BT veri tipi {orig} -> int16 (HU) olarak kaydedildi.")
+    return True
+
+
 def _select_series_dir(dicom_dir: str, preferred_region: str = "abdomen") -> str:
     """
     dicom_dir birden fazla seri içeriyorsa (hasta/tetkik klasörü) DICOM başlıklarına göre
@@ -77,6 +108,7 @@ def convert_dicom_to_nifti(dicom_dir: str, output_dir: str, output_filename: str
                 shutil.rmtree(temp_d2n_dir, ignore_errors=True)
 
                 if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
+                    ensure_int16_ct_file(output_path)
                     print("[SUCCESS] dicom2nifti ile başarıyla dönüştürüldü.")
                     return output_path
         except Exception as e:
@@ -104,7 +136,7 @@ def convert_dicom_to_nifti(dicom_dir: str, output_dir: str, output_filename: str
         reader.MetaDataDictionaryArrayUpdateOn()
         reader.LoadPrivateTagsOn()
         
-        image = reader.Execute()
+        image = _to_int16_ct(reader.Execute())
 
         # SimpleITK LPS koordinat sistemindedir; DICOM yönelimini tam korur
         sitk.WriteImage(image, output_path)
@@ -148,6 +180,8 @@ def resample_image(image_path: str, output_path: str, new_spacing: tuple = (1.0,
         resample.SetInterpolator(sitk.sitkNearestNeighbor if is_label else sitk.sitkLinear)
 
         resampled_image = resample.Execute(image)
+        if not is_label and resampled_image.GetPixelID() == sitk.sitkFloat64:
+            resampled_image = sitk.Cast(resampled_image, sitk.sitkFloat32)
         sitk.WriteImage(resampled_image, output_path)
         return output_path
     except Exception as e:

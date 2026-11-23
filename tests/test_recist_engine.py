@@ -69,4 +69,16 @@ def test_candidate_not_provisional_when_already_pd():
 
 def test_negative_sod_inputs_are_not_crashing():
     assert evaluate_recist(None, None)["decision"] == "NE"
+    # Negatif nadir verilse bile 0'a kırpılır (çökme veya geçersiz negatif değer yok)
+    r = evaluate_recist(50, 50, sod_nadir=-10)
+    assert r["nadir_sod"] == 0.0
+
+
+def test_unreliable_registration_marks_decision_provisional():
+    r = evaluate_recist(50, 0, registration_unreliable=True)
+    assert r["decision"] == "CR"
+    assert r["provisional"] is True
+    assert "Kayıt" in r["explanation"]
+    # Aday yeni lezyon yokken decision_if_new_lesion_confirmed PD'ye dönmemeli
+    assert r["decision_if_new_lesion_confirmed"] == "CR"
 

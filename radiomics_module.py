@@ -52,14 +52,16 @@ def analyze_ct_and_mask_radiomics(ct_nifti_path: str, mask_nifti_path: str, lesi
     ct_img = sitk.ReadImage(ct_nifti_path)
     mask_img = sitk.ReadImage(mask_nifti_path)
 
-    ct_arr = sitk.GetArrayFromImage(ct_img)    # (Z, Y, X)
-    mask_arr = sitk.GetArrayFromImage(mask_img)
-    spacing = ct_img.GetSpacing()              # (sx, sy, sz)
+    ct_arr = sitk.GetArrayViewFromImage(ct_img)    # (Z, Y, X)
+    mask_arr = sitk.GetArrayViewFromImage(mask_img)
+    if ct_arr.shape != mask_arr.shape:
+        raise ValueError(f"BT ({ct_arr.shape}) ve maske ({mask_arr.shape}) boyutları uyuşmuyor.")
+    spacing = ct_img.GetSpacing()                  # (sx, sy, sz)
     voxel_vol = spacing[0] * spacing[1] * spacing[2]
 
     # Eğer belirtilen etiket maskede yoksa lezyon tespit edilmemiştir
-    unique_vals = set(np.unique(mask_arr))
-    if lesion_label_id not in unique_vals:
+    lesion_binary = (mask_arr == lesion_label_id)
+    if not np.any(lesion_binary):
         return {
             "status": "success",
             "total_candidate_regions": 0,
@@ -68,19 +70,25 @@ def analyze_ct_and_mask_radiomics(ct_nifti_path: str, mask_nifti_path: str, lesi
             "preview_image_path": ""
         }
 
-    lesion_binary = (mask_arr == lesion_label_id)
     labeled_mask, num_regions = ndimage.label(lesion_binary)
+    objects = ndimage.find_objects(labeled_mask)
 
     regions_analysis = []
 
     for region_id in range(1, num_regions + 1):
-        region_voxels = (labeled_mask == region_id)
+        sl = objects[region_id - 1]
+        if sl is None:
+            continue
+        # Hız ve bellek için sınırlayıcı kutu (1 voksel sıfır pay -> sınırda yüzey alanı doğru)
+        box = tuple(slice(max(0, s.start - 1), min(dim, s.stop + 1))
+                    for s, dim in zip(sl, labeled_mask.shape))
+        region_voxels = (labeled_mask[box] == region_id)
         voxel_count = int(np.sum(region_voxels))
 
         if voxel_count < 15:  # Küçük artefaktları atla
             continue
 
-        region_hu = ct_arr[region_voxels]
+        region_hu = ct_arr[box][region_voxels]
 
         # 1. HU İstatistikleri
         hu_mean = float(np.mean(region_hu))
@@ -94,8 +102,10 @@ def analyze_ct_and_mask_radiomics(ct_nifti_path: str, mask_nifti_path: str, lesi
         sphericity = calculate_3d_sphericity(region_voxels, spacing)
 
         # Fiziksel Uzayda Kütle Merkezi (SimpleITK LPS)
-        centroid_zyx = ndimage.center_of_mass(region_voxels)
-        physical_centroid = ct_img.TransformContinuousIndexToPhysicalPoint([centroid_zyx[2], centroid_zyx[1], centroid_zyx[0]])
+        com_local = ndimage.center_of_mass(region_voxels)
+        centroid_zyx = [com_local[i] + box[i].start for i in range(3)]
+        physical_centroid = ct_img.TransformContinuousIndexToPhysicalPoint(
+            [float(centroid_zyx[2]), float(centroid_zyx[1]), float(centroid_zyx[0])])
 
         # 3. Kural Tabanlı Sınıflandırma
         label = _density_category(hu_mean, hu_std, hu_iqr, sphericity)

@@ -19,10 +19,20 @@ def test_organ_qc_accepts_normal_volumes():
 def test_organ_qc_flags_cut_off_chest_series():
     qc = organ_qc({"liver": 150, "kidney": 0}, liver_touches_edge=True)
     assert not qc["ok"]
-    assert len(qc["warnings"]) == 3
+    assert len(qc["warnings"]) == 2
+    assert len(qc["notes"]) == 1
 
 
-def test_organ_qc_flags_absurd_liver():
+def test_organ_qc_liver_edge_alone_is_soft_note_not_failure():
+    """Doğru 2.5 mm batın serisi diyafram kubbesinden başlayabilir; tek başına yedek seriye geçirmemeli."""
+    qc = organ_qc({"liver": 1500, "kidney": 300}, liver_touches_edge=True)
+    assert qc["ok"] is True
+    assert qc["warnings"] == []
+    assert len(qc["notes"]) == 1
+
+
+def test_organ_qc_allows_hepatomegaly_and_flags_absurd_liver():
+    assert organ_qc({"liver": 4200, "kidney": 300})["ok"] is True
     assert not organ_qc({"liver": 6000, "kidney": 300})["ok"]
 
 

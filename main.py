@@ -16,7 +16,7 @@ import SimpleITK as sitk
 
 # Proje Modülleri
 from preprocess import convert_dicom_to_nifti, resample_image, apply_windowing_for_visualization
-from inference import run_segmentation_inference, ModelUnavailableError
+from inference import run_segmentation_inference, ModelUnavailableError, find_nnunet_model_folder
 from recist_engine import evaluate_recist
 from radiomics_module import analyze_ct_and_mask_radiomics
 from matching_engine import run_longitudinal_analysis
@@ -68,7 +68,7 @@ class LongitudinalRequest(BaseModel):
 class DecisionRequest(BaseModel):
     sod_baseline: float = Field(..., ge=0, description="Tedavi başlangıç (Baseline) hedef lezyon çap toplamı (mm)")
     sod_followup: float = Field(..., ge=0, description="Takip (Follow-up) hedef lezyon çap toplamı (mm)")
-    sod_nadir: Optional[float] = Field(None, description="Önceki ölçümlerdeki en küçük SOD (Nadir). Yoksa baseline alınır.")
+    sod_nadir: Optional[float] = Field(None, ge=0, description="Önceki ölçümlerdeki en küçük SOD (Nadir). Yoksa baseline alınır.")
     new_lesion: bool = Field(False, description="Radyolog tarafından ONAYLANMIŞ yeni lezyon var mı?")
     new_lesion_candidates: int = Field(0, ge=0, description="Onay bekleyen aday yeni lezyon sayısı")
 
@@ -82,7 +82,7 @@ class FullPipelineRequest(BaseModel):
     study_date: str = ""
     use_llm: bool = False
     llm_api_key: str = ""
-    sod_nadir: Optional[float] = None
+    sod_nadir: Optional[float] = Field(None, ge=0)
     new_lesion_confirmed: bool = False
 
 class SinglePipelineRequest(BaseModel):
@@ -105,11 +105,15 @@ class ReportRequest(BaseModel):
 # ── ENDPOINTS (API UÇ NOKTALARI) ─────────────────────────────────────────────
 
 @app.get("/", tags=["Sistem"])
-def read_root():
+def read_root(model_dir: str = "./models"):
+    found = find_nnunet_model_folder(model_dir)
     return {
         "status": "healthy",
         "system": "HepaRECIST-AI Decision Support Backend",
-        "version": "1.1.0"
+        "version": "1.1.0",
+        "model_ready": found is not None,
+        "model_folds": found[1] if found else [],
+        "mock_enabled": os.environ.get("HEPARECIST_ALLOW_MOCK", "0") == "1",
     }
 
 

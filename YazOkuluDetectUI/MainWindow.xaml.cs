@@ -66,8 +66,9 @@ namespace YazOkuluDetectUI
                     TxtApiStatus.Text = "Python API: Bağlı (http://127.0.0.1:8000)";
                     Log("FastAPI sunucusuyla bağlantı kuruldu.");
 
-                    // Model ağırlığı var mı kontrol et
-                    await CheckAiModeAsync();
+                    string rootJson = await response.Content.ReadAsStringAsync();
+                    // Backend'in gerçek model durumunu ve mock ayarını doğrudan API'den oku
+                    await CheckAiModeAsync(rootJson);
                 }
                 else
                 {
@@ -88,34 +89,43 @@ namespace YazOkuluDetectUI
             }
         }
 
-        /// <summary>Modeller klasöründe eğitilmiş ağırlık dosyası var mı kontrol eder ve AI modu rozetini günceller.</summary>
-        private async Task CheckAiModeAsync()
+        /// <summary>Backend GET / yanıtından gerçek nnU-Net model durumunu okuyup rozeti günceller.</summary>
+        private async Task CheckAiModeAsync(string rootJson)
         {
-            // ./models klasörünü farklı olası geliştirme/çalışma yollarında ara
-            string[] candidateDirs = new[]
+            bool modelReady = false;
+            bool mockEnabled = false;
+            try
             {
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "models"),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "models"),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "models"),
-                Path.Combine(Directory.GetCurrentDirectory(), "models")
-            };
-            bool hasWeights = candidateDirs.Any(d => Directory.Exists(d) &&
-                              (Directory.GetFiles(d, "*.pth", SearchOption.AllDirectories).Length > 0 ||
-                               Directory.GetFiles(d, "*.pt", SearchOption.AllDirectories).Length > 0));
+                var root = JObject.Parse(rootJson);
+                modelReady  = root["model_ready"]?.ToObject<bool>() ?? false;
+                mockEnabled = root["mock_enabled"]?.ToObject<bool>() ?? false;
+            }
+            catch { /* Eski backend yanıtı */ }
 
             await Dispatcher.InvokeAsync(() =>
             {
-                if (hasWeights)
+                if (modelReady)
                 {
                     TxtAiMode.Text = "Gerçek AI Modu (nnU-Net)";
                     TxtAiModeIcon.Text = "🧠";
                     BadgeAiMode.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#064E3B"));
                     TxtAiMode.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#34D399"));
                 }
+                else if (mockEnabled)
+                {
+                    TxtAiMode.Text = "Test/Mock Modu (Sahte Maske)";
+                    TxtAiModeIcon.Text = "🧪";
+                    BadgeAiMode.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#78350F"));
+                    TxtAiMode.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FCD34D"));
+                    Log("UYARI: Backend HEPARECIST_ALLOW_MOCK=1 ile test modunda çalışıyor; sahte maske üretir.");
+                }
                 else
                 {
-                    TxtAiMode.Text = "Test Modu (Model Eğitilmemiş)";
-                    TxtAiModeIcon.Text = "🔧";
+                    TxtAiMode.Text = "Model Yüklü Değil";
+                    TxtAiModeIcon.Text = "⚠️";
+                    BadgeAiMode.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#7F1D1D"));
+                    TxtAiMode.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FCA5A5"));
+                    Log("UYARI: ./models altında geçerli nnU-Net modeli yok (plans.json + dataset.json + fold_X/checkpoint_final.pth). Analiz 503 döner; test için HEPARECIST_ALLOW_MOCK=1 gerekir.");
                 }
             });
         }
@@ -261,29 +271,44 @@ namespace YazOkuluDetectUI
         // ====================================================================
         private async void BtnAnalyze_Click(object sender, RoutedEventArgs e)
         {
+            if (_mode == "longitudinal"
+                && !string.IsNullOrEmpty(_baselinePatientId)
+                && !string.IsNullOrEmpty(_followupPatientId)
+                && !string.Equals(_baselinePatientId.Trim(), _followupPatientId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                var confirm = MessageBox.Show(
+                    $"t₀ ({_baselinePatientId}) ve t₁ ({_followupPatientId}) Hasta ID'leri uyuşmuyor!\nYine de longitudinal analize devam etmek istiyor musunuz?",
+                    "Hasta Kimliği Uyuşmazlığı",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+                if (confirm != MessageBoxResult.Yes)
+                    return;
+            }
+
             BtnAnalyze.IsEnabled = false;
             BorderProgress.Visibility = Visibility.Visible;
             ResetResultPanel();
 
+            bool ok = false;
             try
             {
                 if (_mode == "single")
-                    await RunSinglePipelineAsync();
+                    ok = await RunSinglePipelineAsync();
                 else
-                    await RunLongitudinalPipelineAsync();
+                    ok = await RunLongitudinalPipelineAsync();
             }
             finally
             {
                 BtnAnalyze.IsEnabled = true;
                 BorderProgress.Visibility = Visibility.Collapsed;
-                SetFooterStatus("Analiz tamamlandı.");
+                SetFooterStatus(ok ? "Analiz tamamlandı." : "Analiz tamamlanamadı (loglara bakın).");
             }
         }
 
         // ====================================================================
         //  TEK TEKTİK PİPELINE  →  POST /pipeline-single
         // ====================================================================
-        private async Task RunSinglePipelineAsync()
+        private async Task<bool> RunSinglePipelineAsync()
         {
             Log("─── Tek Tetkik Pipeline Başlatıldı ───");
             SetFooterStatus("Analiz çalışıyor...");
@@ -319,7 +344,7 @@ namespace YazOkuluDetectUI
                 {
                     Log($"HATA: Pipeline isteği başarısız. ({responseStr})");
                     SetProgress(0, "Hata oluştu.");
-                    return;
+                    return false;
                 }
 
                 SetProgress(90, "Adım 3/3: Rapor oluşturuluyor...");
@@ -328,18 +353,20 @@ namespace YazOkuluDetectUI
                 DisplaySingleResults(result, meta);
                 SetProgress(100, "Tamamlandı!");
                 Log("─── Tek Tetkik Pipeline Tamamlandı ───");
+                return true;
             }
             catch (Exception ex)
             {
                 Log($"HATA: {ex.Message}");
                 SetProgress(0, "Hata oluştu.");
+                return false;
             }
         }
 
         // ====================================================================
         //  LONGİTUDİNAL PİPELINE  →  POST /pipeline
         // ====================================================================
-        private async Task RunLongitudinalPipelineAsync()
+        private async Task<bool> RunLongitudinalPipelineAsync()
         {
             Log("─── Longitudinal Pipeline Başlatıldı ───");
             SetFooterStatus("Longitudinal analiz çalışıyor...");
@@ -384,7 +411,7 @@ namespace YazOkuluDetectUI
                 {
                     Log($"HATA: Longitudinal pipeline isteği başarısız. ({responseStr})");
                     SetProgress(0, "Hata oluştu.");
-                    return;
+                    return false;
                 }
 
                 SetProgress(90, "Adım 6/6: Rapor oluşturuluyor...");
@@ -392,11 +419,13 @@ namespace YazOkuluDetectUI
                 DisplayLongitudinalResults(result, metaBaseline);
                 SetProgress(100, "Tamamlandı!");
                 Log("─── Longitudinal Pipeline Tamamlandı ───");
+                return true;
             }
             catch (Exception ex)
             {
                 Log($"HATA: {ex.Message}");
                 SetProgress(0, "Hata oluştu.");
+                return false;
             }
         }
 
@@ -488,6 +517,9 @@ namespace YazOkuluDetectUI
                                      result["segmentation"]?["followup"]?["detected_lesions_count"]?.ToObject<int>() ??
                                      result["segmentation_followup"]?["detected_lesions_count"]?.ToObject<int>() ?? 0;
 
+                double fuVol       = result["segmentation"]?["followup"]?["total_volume_mm3"]?.ToObject<double>() ??
+                                     result["segmentation_followup"]?["total_volume_mm3"]?.ToObject<double>() ?? 0;
+
                 // Karar rozeti rengi ve başlık
                 TxtDecisionBadge.Text    = decision;
                 TxtDecisionExplanation.Text = explanation;
@@ -497,6 +529,7 @@ namespace YazOkuluDetectUI
                 string changeSign = changePct >= 0 ? "+" : "";
                 TxtChangeSummary.Text = $"Δ {changeSign}{changePct:F1}%";
                 TxtLesionCount.Text   = lesionCount.ToString();
+                TxtVolumeSummary.Text = $"{fuVol:F0} mm³";
 
                 switch (decision)
                 {
