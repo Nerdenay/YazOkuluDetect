@@ -231,7 +231,9 @@ def _check_new_lesion_candidate(fu_lesion: Dict, fu_components: np.ndarray,
                                 fu_ct_arr: np.ndarray, min_size_mm: float,
                                 slice_thickness_mm: Optional[float],
                                 hu_similarity: float = 15.0,
-                                overlap_margin_vox: int = 3) -> Dict[str, Any]:
+                                overlap_margin_vox: int = 3,
+                                spacing_xyz: Optional[Tuple[float, ...]] = None,
+                                overlap_margin_mm: float = 3.0) -> Dict[str, Any]:
     """
     Eşleşmeyen bir takip lezyonunu sınıflandırır:
       - too_small                : boyut eşiğinin altında (raporlanır, karar dışı)
@@ -248,8 +250,20 @@ def _check_new_lesion_candidate(fu_lesion: Dict, fu_components: np.ndarray,
         return info
 
     region = fu_components == fu_lesion["id"]
-    near = ndimage.binary_dilation(region, iterations=overlap_margin_vox)
-    if (near & warped_bl_lesion_bin).any():
+    if spacing_xyz is not None:
+        nz_idx = np.nonzero(region)
+        pads = [max(2, int(np.ceil((overlap_margin_mm + 0.5) / float(spacing_xyz[2 - i])))) for i in range(3)]
+        box = tuple(
+            slice(max(0, int(arr.min()) - p), min(dim, int(arr.max()) + 1 + p))
+            for arr, dim, p in zip(nz_idx, region.shape, pads)
+        )
+        sampling = (float(spacing_xyz[2]), float(spacing_xyz[1]), float(spacing_xyz[0]))
+        near_crop = ndimage.distance_transform_edt(~region[box], sampling=sampling) <= overlap_margin_mm
+        has_bl_overlap = bool((near_crop & warped_bl_lesion_bin[box]).any())
+    else:
+        near = ndimage.binary_dilation(region, iterations=overlap_margin_vox)
+        has_bl_overlap = bool((near & warped_bl_lesion_bin).any())
+    if has_bl_overlap:
         info.update(status="present_at_baseline_mask",
                     reason="Bazal segmentasyonda aynı bölgede lezyon mevcut; yeni değil, eşleştirme kontrol edilmeli.")
         return info
@@ -366,7 +380,8 @@ def run_longitudinal_analysis(baseline_ct: str, baseline_mask: str,
     new_checks = [
         _check_new_lesion_candidate(fu_lesions[j], fu_comp, warped_bl_lesion_bin, bl_ct_img,
                                     transform, fu_ct_arr, min_new_lesion_mm,
-                                    followup_slice_thickness_mm)
+                                    followup_slice_thickness_mm,
+                                    spacing_xyz=fu_mask_img.GetSpacing())
         for j in m["unmatched_followup"]
     ]
     candidates = [c for c in new_checks if c["status"] == "candidate_new"]

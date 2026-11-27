@@ -77,6 +77,9 @@ def test_select_best_series_in_tree_reads_dicom_headers(tmp_path):
 def test_detect_timepoint():
     assert detect_timepoint(["T0", "DICOM", "000"]) == "t0"
     assert detect_timepoint(["Study T1", "x"]) == "t1"
+    assert detect_timepoint(["hasta_t1"]) == "t1"
+    assert detect_timepoint(["Abdomen_t1_ct0"]) == "t1"   # ct0 içindeki t0 eşleşmemeli!
+    assert detect_timepoint(["BT_2024"]) == "bt_2024"     # bt2024 içindeki t2 eşleşmemeli!
     assert detect_timepoint(["foo"]) == "foo"
 
 

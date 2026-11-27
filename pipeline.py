@@ -5,7 +5,7 @@ HepaRECIST-AI: Uçtan Uca 4D Longitudinal Analiz & RECIST 1.1 Karar Destek Boru 
 
 Tek bir çağrıyla tüm analiz sürecini yönetir:
   DICOM (t0 + t1) 
-    → Preprocessing (1.0 mm³ Ham HU İzotropik Resampling)
+    → Preprocessing (Ham HU, doğal DICOM çözünürlüğünde int16 NIfTI — eğitimle %100 uyumlu)
     → AI Multi-Organ & Lezyon Segmentasyonu (nnU-Net v2, Label 8; model yoksa hata)
     → Dansite ön-kategorileri ve küresellik (tanı değildir)
     → Boylamsal kayıt (yalnızca konum), doğal uzayda ölçüm, Macar eşleştirme,
@@ -75,33 +75,23 @@ def run_full_pipeline(baseline_dicom_dir: str, followup_dicom_dir: str,
     }
 
     # =========================================================================
-    # ADIM 1: PREPROCESSING (Ham HU ile 1.0mm İzotropik Resampling)
+    # ADIM 1: PREPROCESSING (Ham HU int16, Doğal DICOM Çözünürlüğü — Eğitimle Uyumlu)
     # =========================================================================
     print(f"\n{'─' * 70}")
-    print("[ADIM 1/6] Ön İşleme: DICOM → NIfTI Dönüşümü & İzotropik Resampling...")
+    print("[ADIM 1/6] Ön İşleme: DICOM → int16 NIfTI (Doğal Çözünürlük, Çift İnterpolasyon Yok)...")
     print(f"{'─' * 70}")
 
-    # t0 Baseline Preprocessing
+    # t0 Baseline Preprocessing (nnU-Net kendi iç resampling'ini eğitimle birebir aynı yapar)
     print("  [t0] Baseline işleniyor...")
-    bl_tmp_raw = os.path.join(preprocess_dir, "tmp_raw_baseline.nii.gz")
     bl_final = os.path.join(preprocess_dir, "baseline.nii.gz")
-    
-    convert_dicom_to_nifti(baseline_dicom_dir, preprocess_dir, "tmp_raw_baseline.nii.gz")
-    bl_thickness = _original_slice_thickness(bl_tmp_raw)
-    resample_image(bl_tmp_raw, bl_final, new_spacing=(1.0, 1.0, 1.0), is_label=False)
-    if os.path.exists(bl_tmp_raw):
-        os.remove(bl_tmp_raw)
+    convert_dicom_to_nifti(baseline_dicom_dir, preprocess_dir, "baseline.nii.gz")
+    bl_thickness = _original_slice_thickness(bl_final)
 
     # t1 Follow-up Preprocessing
     print("  [t1] Follow-up işleniyor...")
-    fu_tmp_raw = os.path.join(preprocess_dir, "tmp_raw_followup.nii.gz")
     fu_final = os.path.join(preprocess_dir, "followup.nii.gz")
-    
-    convert_dicom_to_nifti(followup_dicom_dir, preprocess_dir, "tmp_raw_followup.nii.gz")
-    fu_thickness = _original_slice_thickness(fu_tmp_raw)
-    resample_image(fu_tmp_raw, fu_final, new_spacing=(1.0, 1.0, 1.0), is_label=False)
-    if os.path.exists(fu_tmp_raw):
-        os.remove(fu_tmp_raw)
+    convert_dicom_to_nifti(followup_dicom_dir, preprocess_dir, "followup.nii.gz")
+    fu_thickness = _original_slice_thickness(fu_final)
 
     results["preprocessing"] = {
         "baseline_nifti": bl_final,
@@ -310,16 +300,11 @@ def run_single_timepoint_pipeline(dicom_dir: str,
     os.makedirs(preprocess_dir, exist_ok=True)
     os.makedirs(masks_dir, exist_ok=True)
 
-    # 1. Ön İşleme (Ham HU korunur)
+    # 1. Ön İşleme (Ham HU int16, doğal DICOM çözünürlüğü — eğitimle %100 uyumlu)
     print("\n[ADIM 1/3] Ön İşleme...")
-    tmp_raw = os.path.join(preprocess_dir, "tmp_single_raw.nii.gz")
     final_ct = os.path.join(preprocess_dir, "study.nii.gz")
-    
-    convert_dicom_to_nifti(dicom_dir, preprocess_dir, "tmp_single_raw.nii.gz")
-    thickness = _original_slice_thickness(tmp_raw)
-    resample_image(tmp_raw, final_ct, new_spacing=(1.0, 1.0, 1.0), is_label=False)
-    if os.path.exists(tmp_raw):
-        os.remove(tmp_raw)
+    convert_dicom_to_nifti(dicom_dir, preprocess_dir, "study.nii.gz")
+    thickness = _original_slice_thickness(final_ct)
 
     # 2. Segmentasyon
     print("\n[ADIM 2/3] AI Segmentasyon...")

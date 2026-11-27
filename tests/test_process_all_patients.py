@@ -169,22 +169,72 @@ def test_patient_id_map_stays_stable_when_new_patient_added(tmp_path):
     assert ids2["BERK CAN"] == 3
 
 
-def test_strict_qc_rejects_when_no_candidate_passes(tmp_path, monkeypatch):
+def test_strict_qc_default_rejects_writes_preview_and_caches_rejection(tmp_path, monkeypatch):
+    """Hocanın #4 hatası: varsayılan strict_qc=True reddeder, PNG yine üretir ve ikinci koşuda atlar."""
     root = tmp_path / "dicom"
     base = root / "HASTA" / "T0" / "DICOM" / "0000B262"
     write_fake_series(str(base / "BAD1"), n_files=60, thickness=2.5, kernel="B31f")
-    monkeypatch.setattr(ptd, "convert_dicom_to_nifti", _fake_convert([]))
+    calls = []
+    monkeypatch.setattr(ptd, "convert_dicom_to_nifti", _fake_convert(calls))
     monkeypatch.setattr(ptd, "run_totalsegmentator", _fake_totalseg)
     out = tmp_path / "out"
-    ptd.process_all_patients(str(root), str(out), include_unlabeled=True, strict_qc=True)
+
+    # Varsayılan strict_qc=True
+    ptd.process_all_patients(str(root), str(out), include_unlabeled=True)
     raw = out / "nnUNet_raw" / "Dataset001_AbdominalTumor"
     assert not (raw / "imagesTr" / "hasta_001_t0_0000.nii.gz").exists()
+    assert (out / "qc_previews" / "hasta_001_t0.png").exists()   # reddedilen vakanın PNG'si var!
+    assert (out / "itksnap_labels.txt").exists()
+    assert (out / "etiketleme_takip.csv").exists()
+    m = json.load(open(out / "series_manifest.json", encoding="utf-8"))
+    assert m["hasta_001_t0"]["status"] == "QC_REDDEDILDI"
+    assert len(calls) == 1
 
-    # strict kapalıyken aynı vaka QC_UYARI ile alınır
+    # İkinci çalıştırmada reddedilmiş vaka boşuna tekrar işlenmez
+    calls.clear()
+    ptd.process_all_patients(str(root), str(out), include_unlabeled=True)
+    assert calls == []
+
+    # strict_qc=False (--allow_qc_fail) ile aynı vaka QC_UYARI olarak alınır
     out2 = tmp_path / "out2"
     ptd.process_all_patients(str(root), str(out2), include_unlabeled=True, strict_qc=False)
-    m = json.load(open(out2 / "series_manifest.json", encoding="utf-8"))
-    assert m["hasta_001_t0"]["status"] == "QC_UYARI"
+    m2 = json.load(open(out2 / "series_manifest.json", encoding="utf-8"))
+    assert m2["hasta_001_t0"]["status"] == "QC_UYARI"
+    raw2 = out2 / "nnUNet_raw" / "Dataset001_AbdominalTumor"
+    assert (raw2 / "imagesTr" / "hasta_001_t0_0000.nii.gz").exists()
+
+    # Önceki QC_UYARI vakasında doktor Label 8 çizmişse, strict_qc=True ile yeniden çalışınca
+    # veri setinden çıkarılır ama Label 8 silinmeden recovered_lesions/'a kurtarılır!
+    lbl_arr = sitk.GetArrayFromImage(sitk.ReadImage(str(raw2 / "labelsTr" / "hasta_001_t0.nii.gz")))
+    lbl_arr[5:8, 5:8, 5:8] = 8
+    write_label(raw2 / "labelsTr" / "hasta_001_t0.nii.gz", lbl_arr, SP)
+    ptd.process_all_patients(str(root), str(out2), include_unlabeled=True, strict_qc=True)
+    assert not (raw2 / "imagesTr" / "hasta_001_t0_0000.nii.gz").exists()
+    rec = list(out2.glob("stale_backup_*/recovered_lesions/hasta_001_t0.nii.gz"))
+    assert len(rec) == 1 and (sitk.GetArrayFromImage(sitk.ReadImage(str(rec[0]))) > 0).sum() == 27
+
+
+def test_full_quality_upgrades_fast_manifest_and_thorax_raises(tmp_path, monkeypatch):
+    import pytest
+    root = tmp_path / "dicom"
+    base = root / "HASTA" / "T0" / "DICOM" / "0000B262"
+    write_fake_series(str(base / "GOOD"), n_files=30, thickness=2.5, kernel="B31f")
+    calls = []
+    monkeypatch.setattr(ptd, "convert_dicom_to_nifti", _fake_convert(calls))
+    monkeypatch.setattr(ptd, "run_totalsegmentator", _fake_totalseg)
+    out = tmp_path / "out"
+
+    ptd.process_all_patients(str(root), str(out), include_unlabeled=True, fast_mode=True)
+    assert len(calls) == 1
+    # --full_quality (fast_mode=False) çalıştırıldığında fast çıktı yeniden üretilip yükseltilir
+    ptd.process_all_patients(str(root), str(out), include_unlabeled=True, fast_mode=False)
+    assert len(calls) == 2
+    m = json.load(open(out / "series_manifest.json", encoding="utf-8"))
+    assert m["hasta_001_t0"]["ts_quality"] == "full"
+
+    # Faz 2 eklenene kadar thorax engellenir
+    with pytest.raises(NotImplementedError):
+        ptd.process_all_patients(str(root), str(out), preferred_region="thorax")
 
 
 def test_unlabeled_cases_are_excluded_by_default(tmp_path, monkeypatch):

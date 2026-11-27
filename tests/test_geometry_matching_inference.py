@@ -40,12 +40,25 @@ def test_small_noise_components_are_dropped():
 
 def test_organ_assignment_from_surrounding_label():
     arr = _sphere_mask(r=6)
-    arr[(arr == 0)] = 0
     organ = np.zeros_like(arr)
     organ[:, :, :] = 1
     organ[arr == 8] = 8
     lesions, _ = extract_lesions(sitk.GetImageFromArray(organ), 8)
     assert lesions[0]["organ"] == "karaciger"
+
+
+def test_anisotropic_2p5mm_uses_physical_volume_and_shell():
+    """2.5 mm z-aralığında fiziksel kabuk (3 mm) z yönünde 7.5 mm şişip başka organa taşmamalı."""
+    arr = np.zeros((20, 40, 40), np.uint8)
+    arr[5:15, 5:35, 5:35] = 1     # karaciğer
+    arr[13:16, 5:35, 5:35] = 2    # 5 mm yukarıda dalak (2 kesit üstte = 5 mm)
+    arr[9:11, 16:22, 16:22] = 8   # z=9..10 (2*6*6=72 vx, 1*1*2.5=2.5 -> 180 mm³)
+    img = sitk.GetImageFromArray(arr)
+    img.SetSpacing((1.0, 1.0, 2.5))
+    lesions, _ = extract_lesions(img, 8, slice_thickness_mm=2.5)
+    assert len(lesions) == 1
+    assert lesions[0]["organ"] == "karaciger"
+    assert lesions[0]["volume_mm3"] == 180.0
 
 
 def test_target_selection_limits():

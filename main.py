@@ -46,6 +46,10 @@ class PreprocessRequest(BaseModel):
     dicom_dir: str
     output_dir: str
     output_filename: str
+    resample_to_mm: Optional[float] = Field(
+        None, gt=0,
+        description="İsteğe bağlı izotropik yeniden örnekleme (mm). Varsayılan None: eğitimle uyumlu doğal BT çözünürlüğü."
+    )
 
 class PredictRequest(BaseModel):
     nifti_path: str
@@ -120,8 +124,8 @@ def read_root(model_dir: str = "./models"):
 @app.post("/preprocess", tags=["Ön İşleme"])
 def preprocess_endpoint(request: PreprocessRequest):
     """
-    DICOM serisini okur, ham HU değerleriyle 1.0mm izotropik NIfTI üretir.
-    Bu dosya hem nnU-Net hem de Radiomics modülünün ortak girdisidir.
+    DICOM serisini okur, ham HU int16 NIfTI üretir. Varsayılan olarak doğal BT çözünürlüğü
+    korunur (nnU-Net eğitimiyle %100 uyumlu); istenirse resample_to_mm ile yeniden örneklenir.
     """
     if not os.path.exists(request.dicom_dir):
         raise HTTPException(
@@ -131,27 +135,29 @@ def preprocess_endpoint(request: PreprocessRequest):
 
     try:
         os.makedirs(request.output_dir, exist_ok=True)
-        raw_temp_name = "raw_" + request.output_filename
-        raw_temp_path = os.path.join(request.output_dir, raw_temp_name)
         final_path = os.path.join(request.output_dir, request.output_filename)
 
-        # 1. DICOM -> NIfTI (Ham Hounsfield Unit korunur)
-        convert_dicom_to_nifti(request.dicom_dir, request.output_dir, raw_temp_name)
-
-        # 2. 1.0 mm İzotropik Resampling (Tek seferde)
-        resample_image(raw_temp_path, final_path, new_spacing=(1.0, 1.0, 1.0), is_label=False)
-
-        # Geçici ham dosyayı temizle
-        if os.path.exists(raw_temp_path) and raw_temp_path != final_path:
-            os.remove(raw_temp_path)
+        if request.resample_to_mm is not None:
+            raw_temp_name = "raw_" + request.output_filename
+            raw_temp_path = os.path.join(request.output_dir, raw_temp_name)
+            convert_dicom_to_nifti(request.dicom_dir, request.output_dir, raw_temp_name)
+            orig_thickness = round(float(sitk.ReadImage(raw_temp_path).GetSpacing()[2]), 3)
+            sp = float(request.resample_to_mm)
+            resample_image(raw_temp_path, final_path, new_spacing=(sp, sp, sp), is_label=False)
+            if os.path.exists(raw_temp_path) and raw_temp_path != final_path:
+                os.remove(raw_temp_path)
+        else:
+            convert_dicom_to_nifti(request.dicom_dir, request.output_dir, request.output_filename)
+            orig_thickness = round(float(sitk.ReadImage(final_path).GetSpacing()[2]), 3)
 
         img = sitk.ReadImage(final_path)
 
         return {
             "status": "success",
-            "message": "Ham HU korumalı izotropik NIfTI başarıyla oluşturuldu.",
+            "message": "Ham HU korumalı int16 NIfTI başarıyla oluşturuldu.",
             "file_path": final_path,
             "spacing": img.GetSpacing(),
+            "original_slice_thickness_mm": orig_thickness,
             "size": img.GetSize()
         }
 

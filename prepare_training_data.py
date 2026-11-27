@@ -87,7 +87,7 @@ except ImportError as e:
 from series_selector import (SELECTOR_VERSION, DEFAULT_TARGET_THICKNESS, find_candidate_dirs,
                              rank_series, detect_timepoint, describe, write_selection_csv,
                              read_series_info, score_series)
-from dataset_qc import organ_qc, save_qc_preview
+from dataset_qc import organ_qc, save_qc_preview, write_itksnap_label_descriptions
 
 
 # ── Organ & TotalSegmentator Tanımları ───────────────────────────────────────
@@ -305,6 +305,32 @@ def run_totalsegmentator(nifti_path: str, ts_output_dir: str, fast: bool = True)
         return False
 
 
+def _extract_manual_lesion_binary(label_path: str, lesion_label: int = 8) -> "sitk.Image":
+    """
+    Manuel lezyon dosyasından YALNIZCA lezyon maskesini (ikili uint8: 0/1) çıkarır.
+
+    Kritik koruma: Doktor ITK-SNAP'te labelsTr dosyasını (Labels 1-7 organlar + Label 8
+    lezyon) açıp üstüne Label 8 boyayıp kaydettiyse dosyada birden fazla etiket (veya 2-7
+    organ etiketleri) bulunur. Bu durumda '> 0' almak tüm karaciğer/dalak/böbrekleri lezyona
+    çevirir! Çok etiketli dosyalarda YALNIZCA '== lesion_label' (8) alınır; tek etiketli
+    ikili lezyon maskelerinde ({0, 1} veya {0, 8}) '> 0' alınır.
+    """
+    lab = sitk.ReadImage(label_path)
+    if lab.GetNumberOfComponentsPerPixel() > 1:
+        lab = sitk.VectorIndexSelectionCast(lab, 0)
+    arr = sitk.GetArrayViewFromImage(lab)
+    nz = {int(v) for v in np.unique(arr) if v != 0}
+    if not nz:
+        bin_arr = np.zeros(arr.shape, dtype=np.uint8)
+    elif len(nz) > 1 or any(v in (2, 3, 4, 5, 6, 7) for v in nz):
+        bin_arr = (arr == lesion_label).astype(np.uint8)
+    else:
+        bin_arr = (arr > 0).astype(np.uint8)
+    out = sitk.GetImageFromArray(bin_arr)
+    out.CopyInformation(lab)
+    return out
+
+
 def _resample_label_to_reference(label_path: str, ref_img: "sitk.Image") -> np.ndarray:
     """
     Etiket dosyasını referans görüntünün FİZİKSEL geometrisine (origin, spacing,
@@ -320,8 +346,8 @@ def _resample_label_to_reference(label_path: str, ref_img: "sitk.Image") -> np.n
     return sitk.GetArrayFromImage(out)
 
 
-def _physical_volume_ml(label_path: str) -> float:
-    img = sitk.ReadImage(label_path)
+def _physical_volume_ml(label_path_or_img) -> float:
+    img = sitk.ReadImage(label_path_or_img) if isinstance(label_path_or_img, (str, Path)) else label_path_or_img
     arr = sitk.GetArrayViewFromImage(img)
     sp = img.GetSpacing()
     return float((arr > 0).sum()) * sp[0] * sp[1] * sp[2] / 1000.0
@@ -362,16 +388,20 @@ def merge_organ_and_lesion_labels(ts_output_dir: str, ref_nifti_path: str, manua
         stats["volumes_ml"][name] = round(float(np.count_nonzero(merged == lab)) * vox_ml, 1)
     stats["liver_touches_edge"] = bool((merged[0] == 1).any() or (merged[-1] == 1).any())
 
-    # 2. Elle çizilmiş lezyon maskesi (Label 8)
+    # 2. Elle çizilmiş lezyon maskesi (Label 8 — çok etiketli dosyada YALNIZCA == 8 alınır)
     if manual_lesion_path and os.path.exists(manual_lesion_path):
         stats["has_manual_lesion_mask"] = True
-        lesion_data = _resample_label_to_reference(manual_lesion_path, ref_img)
+        lesion_img = _extract_manual_lesion_binary(manual_lesion_path, lesion_label=8)
+        resampled_lesion = sitk.Resample(
+            lesion_img, ref_img, sitk.Transform(), sitk.sitkNearestNeighbor, 0, sitk.sitkUInt8
+        )
+        lesion_data = sitk.GetArrayFromImage(resampled_lesion)
         merged[lesion_data > 0] = 8
         stats["lesion_voxels"] = int(np.sum(lesion_data > 0))
         stats["has_lesion"] = stats["lesion_voxels"] > 0
 
         # Geometri doğrulaması: yeniden örnekleme sonrası hacim korunmalı
-        src_ml = _physical_volume_ml(manual_lesion_path)
+        src_ml = _physical_volume_ml(lesion_img)
         dst_ml = stats["lesion_voxels"] * vox_ml
         if src_ml > 0 and (dst_ml == 0 or abs(dst_ml - src_ml) / src_ml > 0.3):
             stats["geometry_warning"] = (f"Lezyon hacmi hizalamada değişti ({src_ml:.2f} -> {dst_ml:.2f} mL). "
@@ -499,7 +529,8 @@ def _count_training_files(images_tr: str, labels_tr: str):
     return imgs, missing
 
 
-def _is_valid_resume(case_id, item, manifest, images_tr, labels_tr, max_attempts, trust_existing) -> bool:
+def _is_valid_resume(case_id, item, manifest, images_tr, labels_tr, max_attempts, trust_existing,
+                     strict_qc: bool = True, ts_quality: str = None) -> bool:
     final_img = Path(images_tr) / f"{case_id}_0000.nii.gz"
     final_lbl = Path(labels_tr) / f"{case_id}.nii.gz"
     try:
@@ -516,7 +547,36 @@ def _is_valid_resume(case_id, item, manifest, images_tr, labels_tr, max_attempts
     if not entry or entry.get("selector_version") != SELECTOR_VERSION:
         return False
     allowed = {c["path"] for c in item["candidates"][:max(1, max_attempts)]}
-    return entry.get("source") in allowed
+    if entry.get("source") not in allowed:
+        return False
+    # Önceki çalıştırmada QC_UYARI ile girmiş vaka strict_qc açıkken atlanmamalı, yeniden değerlendirilmeli
+    if strict_qc and (entry.get("status") == "QC_UYARI" or (entry.get("qc") or {}).get("ok") is False):
+        return False
+    # --full_quality istendiyse önceki --fast çıktısı yükseltilir (mevcut doktor Label 8'i yoksa)
+    if ts_quality == "full" and entry.get("ts_quality") != "full" and not _label_has_lesion(final_lbl):
+        return False
+    return True
+
+
+def _is_cached_qc_rejection(case_id, item, manifest, images_tr, labels_tr, max_attempts,
+                            strict_qc: bool, ts_quality: str) -> bool:
+    """Daha önce aynı seri & seçici sürümüyle QC'den reddedilmiş vakayı boşuna tekrar çalıştırmaz."""
+    if not strict_qc:
+        return False
+    entry = manifest.get(case_id)
+    if not entry or entry.get("status") != "QC_REDDEDILDI":
+        return False
+    if entry.get("selector_version") != SELECTOR_VERSION:
+        return False
+    if ts_quality == "full" and entry.get("ts_quality") != "full":
+        return False
+    allowed = {c["path"] for c in item["candidates"][:max(1, max_attempts)]}
+    if entry.get("source") not in allowed:
+        return False
+    # Veri setinde artık dosyası kalmadıysa güvenle atla
+    if (Path(images_tr) / f"{case_id}_0000.nii.gz").exists() or (Path(labels_tr) / f"{case_id}.nii.gz").exists():
+        return False
+    return True
 
 
 def _make_ts_input(nifti_out: str, tmp_dir: Path, tag: str):
@@ -638,6 +698,55 @@ def _write_qc_csv(manifest: dict, csv_path: Path) -> None:
             })
 
 
+def _write_labeling_tracker(series_list: list, manifest: dict, labels_tr: str, tracker_path: Path,
+                            labels_ts: str = None) -> None:
+    """
+    Doktorun hangi vakaya baktığını işaretlemesi için etiketleme_takip.csv yazar/günceller.
+    Önceden doktorun doldurduğu durum ('lezyonlu'/'temiz'/'sorunlu') ve notlar korunur.
+    """
+    import csv
+    existing = {}
+    if tracker_path.is_file():
+        try:
+            with open(tracker_path, "r", encoding="utf-8-sig", newline="") as f:
+                for row in csv.DictReader(f):
+                    cid = (row.get("case_id") or "").strip()
+                    if cid:
+                        existing[cid] = {
+                            "durum": (row.get("durum") or "").strip(),
+                            "notlar": (row.get("notlar") or "").strip(),
+                        }
+        except OSError:
+            pass
+
+    fields = ["case_id", "patient", "timepoint", "qc_status", "slice_thickness",
+              "has_lesion_label8", "durum", "notlar"]
+    with open(tracker_path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for item in series_list:
+            cid = item["case_id"]
+            e = manifest.get(cid, {})
+            lbl_path = Path(labels_tr) / f"{cid}.nii.gz"
+            if not lbl_path.is_file() and labels_ts:
+                lbl_path = Path(labels_ts) / f"{cid}.nii.gz"
+            has_l8 = _label_has_lesion(lbl_path) if lbl_path.is_file() else False
+            prev = existing.get(cid, {})
+            durum = prev.get("durum") or ("lezyonlu" if has_l8 else "bakilmadi")
+            if has_l8 and durum == "bakilmadi":
+                durum = "lezyonlu"
+            w.writerow({
+                "case_id": cid,
+                "patient": item["folder_name"],
+                "timepoint": item["timepoint"],
+                "qc_status": e.get("status", "BEKLIYOR"),
+                "slice_thickness": e.get("slice_thickness"),
+                "has_lesion_label8": "EVET" if has_l8 else "HAYIR",
+                "durum": durum,
+                "notlar": prev.get("notlar", ""),
+            })
+
+
 # ── Ana İşlem Orkestrasyonu ──────────────────────────────────────────────────
 
 def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: str = None,
@@ -645,25 +754,34 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
                          include_unlabeled: bool = False, test_fraction: float = 0.2, seed: int = 42,
                          preferred_region: str = "abdomen", target_thickness: float = None,
                          max_series_attempts: int = 2, trust_existing: bool = False,
-                         strict_qc: bool = False, series_override: dict = None,
+                         strict_qc: bool = True, series_override: dict = None,
                          qc_previews: bool = True):
     """
     include_unlabeled: False (varsayılan) ise elle lezyon maskesi OLMAYAN seriler eğitime
-        alınmaz. Lezyonu olan ama çizilmemiş bir seri, modele "lezyon = arka plan"
-        öğretir. Yalnızca gerçekten lezyonsuz olduğu radyologca bilinen seriler için
-        True yapın (veya o seriler için boş maske dosyası verin).
+        alınmaz. Etiketleme ön-hazırlığı için ayrı --output_dir ile True verin.
     test_fraction: Hasta düzeyinde ayrılan, eğitimde hiç kullanılmayan test oranı.
-    preferred_region: 'abdomen' veya 'thorax'. DICOM başlıklarına göre seri seçilir
-        (abdomen için hedef 2.5 mm, yumuşak doku kernel'i; kemik/akciğer/MPR elenir).
+        Doktora tek klasörde vermek için 0, eğitim öncesi bölme için 0.2 kullanın.
+    preferred_region: Bu fazda 'abdomen' desteklenir (Dataset001_AbdominalTumor).
+        Toraks/akciğer Faz 2'de ayrı veri seti (Dataset002_ThoraxLung) olarak eklenecektir.
     max_series_attempts: QC başarısız olursa denenecek en fazla aday seri sayısı.
-    trust_existing: True ise manifest'te kaynağı doğrulanamayan eski çıktılar da kabul edilir
-        (önerilmez; eski hatalı seri seçimini korur).
-    strict_qc: True ise QC'yi geçemeyen vakalar veri setine ALINMAZ.
+    trust_existing: True ise manifest'te kaynağı doğrulanamayan eski çıktılar da kabul edilir.
+    strict_qc: True (varsayılan) ise organ QC'den kalan vakalar veri setine ALINMAZ,
+        yalnızca qc_previews/ içine önizleme PNG'si kaydedilir. Eski davranış için False
+        (--allow_qc_fail) verilebilir.
     series_override: {case_id: seri_klasörü} elle seçim.
     """
+    if preferred_region != "abdomen":
+        raise NotImplementedError(
+            "Bu fazda prepare_training_data.py yalnızca 'abdomen' (Dataset001_AbdominalTumor) "
+            "organları ve batın QC'si ile yapılandırılmıştır. Toraks/akciğer metastazları için "
+            "ayrı akciğer lobu ROI'leri ve toraks QC'si içeren Dataset002_ThoraxLung (Faz 2) "
+            "gereklidir. Seri incelemesi için '--list_series --preferred_region thorax' kullanabilirsiniz."
+        )
+
     start_time = datetime.now()
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
+    ts_quality = "fast" if fast_mode else "full"
 
     local_temp = Path("/content/temp_work") if os.path.exists("/content") else output_path / "temp_work"
     dirs = {"nifti": local_temp / "01_nifti", "ts": local_temp / "02_ts_masks",
@@ -675,6 +793,10 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
     images_tr = nnunet_paths["imagesTr"]
     labels_tr = nnunet_paths["labelsTr"]
     restore_split_state(nnunet_paths)
+
+    # ITK-SNAP etiket açıklama dosyası (Label 8 = parlak turuncu 'lesion')
+    write_itksnap_label_descriptions(str(output_path / "itksnap_labels.txt"))
+    write_itksnap_label_descriptions(str(Path(nnunet_paths["dataset_dir"]) / "itksnap_labels.txt"))
 
     manifest_path = output_path / "series_manifest.json"
     manifest = _load_manifest(manifest_path)
@@ -689,7 +811,7 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
     print(f"  HepaRECIST-AI: Multi-Organ & Tümör Veri Hazırlama Pipeline")
     print(f"{'='*65}")
     print(f"  Hesaplama Donanımı : {'CUDA GPU (' + gpu_name + ')' if has_cuda else '⚠️ CPU (DİKKAT: Aşırı yavaş!)'}")
-    print(f"  Hedef Anatomik Alan: {preferred_region.upper()} (hedef kesit kalınlığı: {tt} mm, seçici v{SELECTOR_VERSION})")
+    print(f"  Hedef Anatomik Alan: {preferred_region.upper()} (hedef: {tt} mm, TS={ts_quality}, seçici v{SELECTOR_VERSION})")
     print(f"  Kaynak DICOM       : {dicom_root}")
     print(f"  Manuel Lezyonlar   : {manual_lesions_dir if manual_lesions_dir else 'Belirtilmedi (Sadece organlar)'}")
     print(f"  QC / Yedek Seri    : en fazla {max_series_attempts} aday, strict_qc={strict_qc}")
@@ -714,19 +836,35 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
 
         print(f"[{idx}/{len(series_list)}] {item['folder_name']} [{item['timepoint'].upper()}] → {case_id}")
 
-        if _is_valid_resume(case_id, item, manifest, images_tr, labels_tr, max_series_attempts, trust_existing):
+        if _is_valid_resume(case_id, item, manifest, images_tr, labels_tr, max_series_attempts,
+                            trust_existing, strict_qc=strict_qc, ts_quality=ts_quality):
             print(f"    [RESUME] ✅ {case_id} tamamlanmış ve kaynak seri doğrulanmış, atlanıyor.\n")
             e = manifest.get(case_id, {})
             results.append({"id": case_id, "status": "TAMAMLANDI", "source": e.get("source", item["path"]),
                             "patient_idx": item["patient_idx"], "qc_ok": (e.get("qc") or {}).get("ok")})
             continue
 
-        # Eski sürümle üretilmiş (manifest'siz) çıktı mevcutsa: önce doğru seriye ait olup olmadığını
-        # kontrol et (kabul edilirse doktorun çizdiği Label 8 korunur); değilse SİLMEDEN yedekle.
+        if _is_cached_qc_rejection(case_id, item, manifest, images_tr, labels_tr, max_series_attempts,
+                                   strict_qc=strict_qc, ts_quality=ts_quality):
+            e = manifest.get(case_id, {})
+            print(f"    [RESUME] ⛔ {case_id} daha önce QC'den reddedilmiş, tekrar işlenmiyor "
+                  "(series_override veya --allow_qc_fail ile değiştirebilirsiniz).\n")
+            results.append({"id": case_id, "status": "QC_REDDEDILDI",
+                            "warnings": (e.get("qc") or {}).get("warnings", []),
+                            "patient_idx": item["patient_idx"]})
+            continue
+
+        # Eski sürümle üretilmiş (manifest'siz veya QC_UYARI'lı) çıktı mevcutsa:
+        # önce doğru seriye ait olup olmadığını kontrol et; değilse SİLMEDEN yedekle.
         existing_img = Path(images_tr) / f"{case_id}_0000.nii.gz"
         existing_lbl = Path(labels_tr) / f"{case_id}.nii.gz"
         if existing_img.exists() or existing_lbl.exists():
-            adopted, adopt_qc, adopt_nz = _try_adopt_existing(case_id, item, images_tr, labels_tr)
+            prev_entry = manifest.get(case_id) or {}
+            prev_had_qc_warn = prev_entry.get("status") == "QC_UYARI" or (prev_entry.get("qc") or {}).get("ok") is False
+            has_existing_l8 = existing_lbl.is_file() and _label_has_lesion(existing_lbl)
+            can_adopt = (not prev_had_qc_warn) and (fast_mode or has_existing_l8)
+            adopted, adopt_qc, adopt_nz = (_try_adopt_existing(case_id, item, images_tr, labels_tr)
+                                           if can_adopt else (False, None, None))
             if adopted:
                 ensure_int16_ct_file(str(existing_img))
                 top_cand = item["candidates"][0]
@@ -742,6 +880,7 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
                     "series_uid": top_cand.get("series_uid"), "series_description": top_cand.get("series_description"),
                     "slice_thickness": top_cand.get("slice_thickness"), "kernel": top_cand.get("kernel"),
                     "slice_count": adopt_nz, "score": top_cand.get("score"),
+                    "ts_quality": prev_entry.get("ts_quality", ts_quality),
                     "qc": adopt_qc, "status": "OK", "attempts": 0, "adopted": True,
                     "processed_at": datetime.now().isoformat(timespec="seconds"),
                 }
@@ -750,10 +889,13 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
                       "mevcut etiketler korundu.\n")
                 results.append({"id": case_id, "status": "TAMAMLANDI", "source": top_cand["path"],
                                 "patient_idx": item["patient_idx"], "qc_ok": True,
-                                "has_lesion": _label_has_lesion(existing_lbl)})
+                                "has_lesion": has_existing_l8})
                 continue
 
-            print(f"    [BAYAT] ♻️ {case_id}: önceki çıktının kaynak serisi doğrulanamadı; yedeklenip yeniden üretiliyor.")
+            reason_txt = ("QC_UYARI ile girmiş eski vaka yeniden değerlendiriliyor"
+                          if prev_had_qc_warn else
+                          "önceki çıktının kaynak serisi/kalitesi doğrulanamadı; yedeklenip yeniden üretiliyor")
+            print(f"    [BAYAT] ♻️ {case_id}: {reason_txt}.")
             binfo = _backup_case_outputs(images_tr, labels_tr, case_id, backup_root)
             if binfo["has_lesion"]:
                 print(f"    [UYARI] ⚠️ {case_id} eski etiketinde Label 8 (lezyon) bulundu! "
@@ -800,21 +942,32 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
             print(f"    [3/4] ❌ {case_id} geometri uyuşmazlığı nedeniyle eğitime alınmadı.\n")
             _discard_attempt(best)
             continue
-        if strict_qc and not qc["ok"]:
-            results.append({"id": case_id, "status": "QC_REDDEDILDI", "warnings": qc["warnings"],
-                            "patient_idx": item["patient_idx"]})
-            print(f"    [QC] ⛔ {case_id}: strict_qc açık, vaka veri setine alınmadı.\n")
-            _discard_attempt(best)
-            continue
-
-        # QC önizleme PNG'si (doktor ITK-SNAP açmadan hızlıca bakabilsin)
+        # QC önizleme PNG'si her durumda üretilir (reddedilen vakada doktor/geliştirici nedenini görsün)
         if qc_previews:
+            tag_qc = "QC OK" if qc["ok"] else ("QC REDDEDİLDİ" if strict_qc else "QC UYARI")
             try:
                 save_qc_preview(best["nifti"], best["label"], str(previews_dir / f"{case_id}.png"),
                                 title=f"{case_id} | {cand.get('series_description') or '-'} | "
-                                      f"{cand.get('slice_thickness')} mm | {'QC OK' if qc['ok'] else 'QC UYARI'}")
+                                      f"{cand.get('slice_thickness')} mm | {tag_qc}")
             except Exception as pv_err:  # noqa: BLE001
                 print(f"    [QC] önizleme üretilemedi: {pv_err}")
+
+        if strict_qc and not qc["ok"]:
+            manifest[case_id] = {
+                "selector_version": SELECTOR_VERSION, "source": cand["path"],
+                "series_uid": cand.get("series_uid"), "series_description": cand.get("series_description"),
+                "slice_thickness": cand.get("slice_thickness"), "kernel": cand.get("kernel"),
+                "slice_count": cand.get("slice_count"), "score": cand.get("score"),
+                "ts_quality": ts_quality, "qc": qc, "status": "QC_REDDEDILDI",
+                "attempts": len(attempts), "processed_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            _save_manifest(manifest_path, manifest)
+            results.append({"id": case_id, "status": "QC_REDDEDILDI", "warnings": qc["warnings"],
+                            "patient_idx": item["patient_idx"]})
+            print(f"    [QC] ⛔ {case_id}: organ QC geçemedi, veri setine alınmadı (önizleme qc_previews/ içinde).\n")
+            _discard_attempt(best)
+            force_ram_cleanup()
+            continue
 
         # 4. nnU-Net v2 Dizinine Kopyala
         final_img = Path(images_tr) / f"{case_id}_0000.nii.gz"
@@ -832,7 +985,7 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
                 "series_uid": cand.get("series_uid"), "series_description": cand.get("series_description"),
                 "slice_thickness": cand.get("slice_thickness"), "kernel": cand.get("kernel"),
                 "slice_count": cand.get("slice_count"), "score": cand.get("score"),
-                "qc": qc, "status": status, "attempts": len(attempts),
+                "ts_quality": ts_quality, "qc": qc, "status": status, "attempts": len(attempts),
                 "processed_at": datetime.now().isoformat(timespec="seconds"),
             }
             _save_manifest(manifest_path, manifest)
@@ -873,24 +1026,32 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
         if len(tr_imgs) != ok_count:
             print(f"[UYARI] ⚠️ imagesTr sayısı ({len(tr_imgs)}) ile dataset.json ({ok_count}) farklı; eski artık dosyaları kontrol edin.")
         _write_qc_csv(manifest, output_path / "qc_report.csv")
+        _write_labeling_tracker(series_list, manifest, labels_tr, output_path / "etiketleme_takip.csv",
+                                labels_ts=os.path.join(nnunet_paths["dataset_dir"], "labelsTs"))
 
         elapsed = int((datetime.now() - start_time).total_seconds())
         n_warn = [r for r in results if r["status"] == "QC_UYARI" or
                   (r["status"] == "TAMAMLANDI" and r.get("qc_ok") is False)]
+        n_rej = [r for r in results if r["status"] == "QC_REDDEDILDI"]
         print(f"\n{'='*65}\n  ÖZET RAPOR\n{'='*65}")
         print(f"  Toplam Seri       : {len(series_list)}")
         print(f"  Başarılı (toplam) : {len(ok_cases)}")
         print(f"  Lezyonlu Seri     : {sum(1 for r in results if r.get('has_lesion'))}")
         print(f"  Etiketsiz (çıkarıldı): {sum(1 for r in results if r['status'] == 'ETIKETSIZ')}")
         print(f"  Geometri uyarısı  : {sum(1 for r in results if r['status'] == 'GEOMETRI_UYARI')}")
+        print(f"  QC reddedilen     : {len(n_rej)}  (qc_previews/ ve series_selection_report.csv'ye bakın)")
         print(f"  QC uyarılı vaka   : {len(n_warn)}  (qc_report.csv ve qc_previews/ klasörüne bakın)")
         print(f"  Hatalı            : {sum(1 for r in results if r['status'] == 'HATA')}")
         print(f"  Eğitim / Test     : {ok_count} seri / {len(split_info['test_cases'])} seri "
               f"({len(split_info['test_patients'])} test hastası)")
         print(f"  Geçen Süre        : {elapsed // 60}d {elapsed % 60}s")
         print(f"  nnU-Net Raw Dizin : {nnunet_paths['dataset_dir']}")
+        print(f"  ITK-SNAP Etiketler: {output_path / 'itksnap_labels.txt'}")
+        print(f"  Etiketleme Takip  : {output_path / 'etiketleme_takip.csv'}")
         print(f"  Seri seçim raporu : {output_path / 'series_selection_report.csv'}")
         print(f"  QC raporu         : {output_path / 'qc_report.csv'}\n{'='*65}\n")
+        for r in n_rej:
+            print(f"  ⛔  {r['id']}: {'; '.join(r.get('warnings') or ['QC reddedildi'])}")
         for r in n_warn:
             print(f"  ⚠️  {r['id']}: {'; '.join(r.get('warnings') or ['(önceki çalıştırmadan QC uyarısı)'])}")
 
@@ -916,7 +1077,9 @@ if __name__ == "__main__":
     parser.add_argument("--max_series_attempts", type=int, default=2,
                         help="Organ QC başarısızsa denenecek en fazla aday seri sayısı")
     parser.add_argument("--strict_qc", action="store_true",
-                        help="QC'yi geçemeyen vakaları veri setine alma")
+                        help="(Artık varsayılan olarak açık) QC'yi geçemeyen vakaları veri setine alma")
+    parser.add_argument("--allow_qc_fail", action="store_true",
+                        help="Organ QC'yi geçemeyen vakaları da QC_UYARI ile veri setine al (önerilmez)")
     parser.add_argument("--trust_existing", action="store_true",
                         help="Kaynağı doğrulanamayan eski çıktıları da kabul et (önerilmez)")
     parser.add_argument("--series_override", default=None,
@@ -949,7 +1112,7 @@ if __name__ == "__main__":
         target_thickness=args.target_thickness,
         max_series_attempts=args.max_series_attempts,
         trust_existing=args.trust_existing,
-        strict_qc=args.strict_qc,
+        strict_qc=not args.allow_qc_fail,
         series_override=override,
         qc_previews=not args.no_qc_previews,
     )

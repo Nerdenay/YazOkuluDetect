@@ -125,52 +125,74 @@ def auto_scan_and_convert(raw_images_dir: str, raw_labels_dir: Optional[str],
     return count
 
 
-def generate_cloud_training_script(target_paths: Dict[str, str], train_all_folds: bool = True) -> str:
+def generate_cloud_training_script(target_paths: Dict[str, str], train_all_folds: bool = False) -> str:
     """
-    RunPod / Vast.ai sunucularında nnU-Net preprocessing ve 5-Fold Cross Validation 
-    eğitimini başlatan Bash script'ini (run_cloud_training.sh) üretir.
+    RunPod / Vast.ai / Colab Pro GPU sunucularında nnU-Net preprocessing ve eğitimi
+    başlatan taşınabilir Linux Bash betiğini (run_cloud_training.sh) üretir.
+    - Sabit Windows/Linux mutlak yolları gömmez; betiğin bulunduğu dizinden otomatik çözer.
+    - Kesinti sonrası checkpoint_latest.pth varsa otomatik '--c' (continue/resume) ekler.
+    - Varsayılan olarak Fold 0 çalıştırır; tam 5-Fold için: FOLDS="0 1 2 3 4" ./run_cloud_training.sh
     """
     base_dir = os.path.abspath(target_paths["base_dir"])
     dataset_id = target_paths["dataset_id"]
-    
-    folds_command = 'for fold in {0..4}; do nnUNetv2_train ' + f'{dataset_id}' + ' 3d_fullres $fold; done' if train_all_folds else f'nnUNetv2_train {dataset_id} 3d_fullres 0'
+    default_folds = "0 1 2 3 4" if train_all_folds else "0"
 
     script_content = f"""#!/bin/bash
+set -euo pipefail
 # ==============================================================================
-# HepaRECIST-AI: RunPod / Cloud GPU Training Script for nnU-Net v2
+# HepaRECIST-AI: Taşınabilir Bulut GPU Eğitim Betiği (nnU-Net v2)
+# Kullanım:
+#   ./run_cloud_training.sh                     # varsayılan FOLDS="{default_folds}"
+#   FOLDS="0 1 2 3 4" ./run_cloud_training.sh   # tam 5-fold eğitim
+#   TRAINER=nnUNetTrainer_250epochs ./run_cloud_training.sh
 # ==============================================================================
 
-export nnUNet_raw="{os.path.join(base_dir, 'nnUNet_raw')}"
-export nnUNet_preprocessed="{os.path.join(base_dir, 'nnUNet_preprocessed')}"
-export nnUNet_results="{os.path.join(base_dir, 'nnUNet_results')}"
+BASE_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
+export nnUNet_raw="$BASE_DIR/nnUNet_raw"
+export nnUNet_preprocessed="$BASE_DIR/nnUNet_preprocessed"
+export nnUNet_results="$BASE_DIR/nnUNet_results"
 
-echo "=== nnU-Net v2 Bulut Eğitim Boru Hattı Başlatılıyor ==="
-echo "nnUNet_raw: $nnUNet_raw"
-echo "nnUNet_preprocessed: $nnUNet_preprocessed"
-echo "nnUNet_results: $nnUNet_results"
+DATASET_ID="{dataset_id}"
+CONFIG="${{CONFIG:-3d_fullres}}"
+TRAINER="${{TRAINER:-nnUNetTrainer}}"
+FOLDS="${{FOLDS:-{default_folds}}}"
+
+echo "=== nnU-Net v2 Bulut Eğitim Boru Hattı ==="
+echo "BASE_DIR            : $BASE_DIR"
+echo "DATASET_ID / CONFIG : $DATASET_ID / $CONFIG ($TRAINER)"
+echo "FOLDS               : $FOLDS"
 
 # 1. Otomatik Planlama ve Ön İşleme (Fingerprint & Preprocessing)
-echo "--> Adım 1: Otomatik Planlama & Preprocessing (Dataset {dataset_id:03d})..."
-nnUNetv2_plan_and_preprocess -d {dataset_id} --verify_dataset_integrity
+echo "--> Adım 1: Planlama & Preprocessing (Dataset $(printf '%03d' "$DATASET_ID"))..."
+nnUNetv2_plan_and_preprocess -d "$DATASET_ID" --verify_dataset_integrity
 
-# Hasta düzeyinde katlar: nnU-Net'in vaka düzeyindeki rastgele bölmesi yerine
-# (aynı hastanın t0/t1 serileri aynı katta kalır)
-DS_NAME=$(basename $(ls -d "$nnUNet_raw"/Dataset{dataset_id:03d}_*))
+# Hasta düzeyinde katlar: aynı hastanın t0/t1 serileri asla train/val arasında bölünmez
+DS_DIR=$(ls -d "$nnUNet_raw"/Dataset$(printf '%03d' "$DATASET_ID")_* | head -n 1)
+DS_NAME=$(basename "$DS_DIR")
 if [ -f "$nnUNet_raw/$DS_NAME/splits_final.json" ]; then
   cp "$nnUNet_raw/$DS_NAME/splits_final.json" "$nnUNet_preprocessed/$DS_NAME/splits_final.json"
   echo "--> Hasta düzeyinde splits_final.json kopyalandı."
 fi
 
-# 2. 3D Full Resolution Eğitimi Başlat (5-Fold Cross Validation)
-echo "--> Adım 2: 3D Full Resolution Eğitimi Başlatılıyor..."
-{folds_command}
+# 2. 3D Full Resolution Eğitimi (Kesinti sonrası otomatik --c resume destekli)
+MODEL_OUT="$nnUNet_results/$DS_NAME/${{TRAINER}}__nnUNetPlans__${{CONFIG}}"
+for FOLD in $FOLDS; do
+  echo "--> Adım 2: Fold $FOLD eğitimi başlatılıyor..."
+  RESUME_FLAG=""
+  if [ -f "$MODEL_OUT/fold_${{FOLD}}/checkpoint_latest.pth" ] && [ ! -f "$MODEL_OUT/fold_${{FOLD}}/checkpoint_final.pth" ]; then
+    echo "    [RESUME] checkpoint_latest.pth bulundu; --c ile devam ediliyor."
+    RESUME_FLAG="--c"
+  fi
+  nnUNetv2_train "$DATASET_ID" "$CONFIG" "$FOLD" -tr "$TRAINER" --npz $RESUME_FLAG
+done
 
-echo "=== Eğitim Tamamlandı! Model Ağırlıkları nnUNet_results Klasöründe ==="
+echo "=== Eğitim Tamamlandı! Model klasörü: $MODEL_OUT ==="
+echo "Canlı çıkarım için bu klasörün TAMAMINI (plans.json, dataset.json, fold_*/checkpoint_final.pth) ./models altına kopyalayın."
 """
     script_path = os.path.join(base_dir, "run_cloud_training.sh")
-    with open(script_path, "w", encoding="utf-8") as f:
+    with open(script_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(script_content)
-        
+
     print(f"[SUCCESS] Bulut eğitim scripti üretildi: {script_path}")
     return script_path
 

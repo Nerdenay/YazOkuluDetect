@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover
     pydicom = None
 
 # Seçici mantığı değiştiğinde artırın; eski çıktılar "bayat" sayılır ve yeniden üretilir.
-SELECTOR_VERSION = 3
+SELECTOR_VERSION = 4
 
 EXCLUDED_DIR_NAMES = {"REPORTS", "RA64", "RA32", "COMMON", "BIN"}
 EXCLUDED_FILE_NAMES = {"DICOMDIR", "REPORTS.TXT", "DESCRIPT.ION"}
@@ -121,16 +121,19 @@ def find_candidate_dirs(root: str, min_files: int = 15) -> Dict[str, int]:
     return candidates
 
 
+_TP_WORD_RE = re.compile(r"(?:^|[^a-z0-9])(t[0-9])(?:$|[^a-z0-9])")
+
+
 def detect_timepoint(rel_parts: List[str]) -> str:
-    """Hastanın alt yolundan zaman noktasını (t0/t1/t2) çıkarır."""
+    """
+    Hastanın alt yolundan zaman noktasını (t0/t1/t2...) çıkarır.
+    Yalnızca kelime sınırı ile ayrılmış etiketler eşleşir ('T0', 'Study T1', 'hasta_t1').
+    'BT_2024' (t2) veya 'Abdomen_t1_ct0' (ct0 -> t0) gibi yanlış alt-dizgi eşleşmelerini önler.
+    """
     for p in rel_parts:
-        c = p.lower().replace(" ", "").replace("-", "").replace("_", "")
-        if "t0" in c:
-            return "t0"
-        if "t1" in c:
-            return "t1"
-        if "t2" in c:
-            return "t2"
+        m = _TP_WORD_RE.search(_norm(p))
+        if m:
+            return m.group(1)
     return rel_parts[0].lower() if rel_parts else "t0"
 
 

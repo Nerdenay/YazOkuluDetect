@@ -17,6 +17,8 @@ import SimpleITK as sitk
 from scipy import ndimage
 from typing import Dict, List, Any
 
+from lesion_geometry import MIN_COMPONENT_VOLUME_MM3
+
 
 def calculate_3d_sphericity(binary_region: np.ndarray, spacing: tuple) -> float:
     """
@@ -84,8 +86,9 @@ def analyze_ct_and_mask_radiomics(ct_nifti_path: str, mask_nifti_path: str, lesi
                     for s, dim in zip(sl, labeled_mask.shape))
         region_voxels = (labeled_mask[box] == region_id)
         voxel_count = int(np.sum(region_voxels))
+        volume_mm3 = float(voxel_count * voxel_vol)
 
-        if voxel_count < 15:  # Küçük artefaktları atla
+        if volume_mm3 < MIN_COMPONENT_VOLUME_MM3:  # Küçük artefaktları fiziksel hacimle atla
             continue
 
         region_hu = ct_arr[box][region_voxels]
@@ -98,7 +101,6 @@ def analyze_ct_and_mask_radiomics(ct_nifti_path: str, mask_nifti_path: str, lesi
         hu_iqr = float(hu_p75 - hu_p25)  # Güvenilir heterojenlik metriği
 
         # 2. Şekil ve Küresellik
-        volume_mm3 = float(voxel_count * voxel_vol)
         sphericity = calculate_3d_sphericity(region_voxels, spacing)
 
         # Fiziksel Uzayda Kütle Merkezi (SimpleITK LPS)

@@ -65,16 +65,58 @@ def organ_qc(volumes_ml: Dict[str, float], liver_touches_edge: bool = False) -> 
     }
 
 
+# ITK-SNAP varsayılan organ renkleri (1-7) + belirgin turuncu lezyon (8).
+# PNG önizlemeleri ve itksnap_labels.txt aynı tek kaynaktan beslenir; böylece
+# pankreas (sarı) / mide (mor) renkleri ITK-SNAP ile birebir uyuşur ve lezyon
+# böbrek mavisiyle karışmaz.
+ITKSNAP_LABELS = [
+    (0,   0,   0,   0, 0, 0, 0, "Clear Label"),
+    (1, 255,   0,   0, 1, 1, 1, "liver"),
+    (2,   0, 255,   0, 1, 1, 1, "spleen"),
+    (3,   0,   0, 255, 1, 1, 1, "kidneys"),
+    (4, 255, 255,   0, 1, 1, 1, "pancreas"),
+    (5,   0, 255, 255, 1, 1, 1, "gallbladder"),
+    (6, 255,   0, 255, 1, 1, 1, "stomach"),
+    (7, 255, 239, 213, 1, 1, 1, "aorta"),
+    (8, 255, 140,   0, 1, 1, 1, "lesion"),
+]
+
 _LABEL_COLORS = {
-    1: (0.90, 0.20, 0.20),   # karaciğer
-    2: (0.20, 0.80, 0.20),   # dalak
-    3: (0.20, 0.30, 0.95),   # böbrek
-    4: (0.85, 0.20, 0.85),   # pankreas
-    5: (0.20, 0.85, 0.85),   # safra kesesi
-    6: (0.95, 0.85, 0.10),   # mide
-    7: (1.00, 0.55, 0.10),   # aorta
-    8: (1.00, 1.00, 1.00),   # lezyon
+    idx: (r / 255.0, g / 255.0, b / 255.0)
+    for idx, r, g, b, *_ in ITKSNAP_LABELS
+    if idx > 0
 }
+
+
+def write_itksnap_label_descriptions(output_path: str) -> str:
+    """
+    ITK-SNAP 'Segmentation -> Import Label Descriptions' için etiket dosyasını yazar.
+    Doktor bunu yüklediğinde 1-7 organlar adlarıyla, Label 8 ('lesion') ise parlak
+    turuncu renkle görünür (böbrek mavisiyle karışmaz).
+    """
+    import os
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    lines = [
+        "################################################",
+        "# ITK-SnAP Label Description File",
+        "# File format:",
+        "# IDX   -R-  -G-  -B-  -A--  VIS MSH  LABEL",
+        "# Fields:",
+        "#    IDX:   Zero-based index",
+        "#    -R-:   Red color component (0..255)",
+        "#    -G-:   Green color component (0..255)",
+        "#    -B-:   Blue color component (0..255)",
+        "#    -A-:   Label transparency (0.00 .. 1.00)",
+        "#    VIS:   Label visibility (0 or 1)",
+        "#    MSH:   Label mesh visibility (0 or 1)",
+        "#  LABEL:   Label description",
+        "################################################",
+    ]
+    for idx, r, g, b, alpha, vis, msh, name in ITKSNAP_LABELS:
+        lines.append(f'{idx:>5d} {r:>5d} {g:>4d} {b:>4d} {alpha:>8d} {vis:>2d} {msh:>2d}    "{name}"')
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return output_path
 
 
 def _overlay(label_slice: np.ndarray) -> np.ndarray:

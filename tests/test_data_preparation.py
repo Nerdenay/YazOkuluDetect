@@ -4,10 +4,10 @@ import os
 import numpy as np
 import SimpleITK as sitk
 
-from dataset_qc import organ_qc, save_qc_preview
+from dataset_qc import organ_qc, save_qc_preview, write_itksnap_label_descriptions, _LABEL_COLORS
 from helpers import make_image, write_fake_series, write_label
 from prepare_nnunet_data import (setup_nnunet_environment, make_patient_level_splits,
-                                 restore_split_state)
+                                 restore_split_state, generate_cloud_training_script)
 import prepare_training_data as ptd
 
 
@@ -156,4 +156,76 @@ def test_manifest_roundtrip(tmp_path):
     ptd._save_manifest(p, {"a": {"x": 1}})
     assert ptd._load_manifest(p) == {"a": {"x": 1}}
     assert ptd._load_manifest(tmp_path / "yok.json") == {}
+
+
+def test_multilabel_manual_file_extracts_only_label8_and_preserves_organs(tmp_path):
+    """Hocanın #1 hatası: doktor labelsTr üstüne Label 8 çizerse organlar lezyona dönüşmemeli!"""
+    ref = make_image((20, 30, 30), spacing=(1.0, 1.0, 2.0))
+    ref_path = str(tmp_path / "ref.nii.gz")
+    sitk.WriteImage(ref, ref_path)
+    ts = tmp_path / "ts"
+    ts.mkdir()
+
+    liver = np.zeros((20, 30, 30), np.uint8)
+    liver[4:16, 4:24, 4:24] = 1        # 4800 voksel karaciğer
+    kid = np.zeros((20, 30, 30), np.uint8)
+    kid[4:10, 25:29, 25:29] = 1
+    write_label(ts / "liver.nii.gz", liver, spacing=(1.0, 1.0, 2.0))
+    write_label(ts / "kidney_left.nii.gz", kid, spacing=(1.0, 1.0, 2.0))
+
+    # Doktorun ITK-SNAP'te labelsTr üstüne 32 voksel Label 8 boyadığı çok etiketli dosya
+    doc_file = np.zeros((20, 30, 30), np.uint8)
+    doc_file[liver > 0] = 1
+    doc_file[kid > 0] = 3
+    doc_file[8:10, 10:14, 10:14] = 8   # 2*4*4 = 32 voksel lezyon
+    doc_path = write_label(tmp_path / "doc_labeled.nii.gz", doc_file, spacing=(1.0, 1.0, 2.0))
+
+    out = str(tmp_path / "merged.nii.gz")
+    stats = ptd.merge_organ_and_lesion_labels(str(ts), ref_path, doc_path, out)
+    merged = sitk.GetArrayFromImage(sitk.ReadImage(out))
+
+    assert stats["lesion_voxels"] == 32
+    assert stats["has_lesion"] is True
+    assert stats["geometry_warning"] is None
+    assert int((merged == 8).sum()) == 32
+    assert int((merged == 1).sum()) == 4800 - 32   # karaciğer yerinde!
+    assert int((merged == 3).sum()) > 0            # böbrek yerinde!
+
+    # Temiz (lezyonsuz) çok etiketli dosya (yalnızca organlar 1 ve 3): 0 lezyon!
+    clean_doc = np.zeros((20, 30, 30), np.uint8)
+    clean_doc[liver > 0] = 1
+    clean_doc[kid > 0] = 3
+    clean_path = write_label(tmp_path / "doc_clean.nii.gz", clean_doc, spacing=(1.0, 1.0, 2.0))
+    stats_clean = ptd.merge_organ_and_lesion_labels(str(ts), ref_path, clean_path, str(tmp_path / "m2.nii.gz"))
+    assert stats_clean["has_manual_lesion_mask"] is True
+    assert stats_clean["lesion_voxels"] == 0
+    assert stats_clean["has_lesion"] is False
+
+    # Tek etiketli ikili lezyon maskesi ({0, 1}): yine doğru çalışır
+    bin_les = np.zeros((20, 30, 30), np.uint8)
+    bin_les[8:10, 10:14, 10:14] = 1
+    bin_path = write_label(tmp_path / "bin_lesion.nii.gz", bin_les, spacing=(1.0, 1.0, 2.0))
+    stats_bin = ptd.merge_organ_and_lesion_labels(str(ts), ref_path, bin_path, str(tmp_path / "m3.nii.gz"))
+    assert stats_bin["lesion_voxels"] == 32
+
+
+def test_itksnap_label_descriptions_and_color_sync(tmp_path):
+    """Hocanın #2 hatası: itksnap_labels.txt yazılır; pankreas sarı, mide mor, lezyon turuncu."""
+    p = write_itksnap_label_descriptions(str(tmp_path / "itksnap_labels.txt"))
+    txt = open(p, encoding="utf-8").read()
+    assert '"liver"' in txt and '"lesion"' in txt
+    assert '255  140    0' in txt          # turuncu lezyon (Label 8)
+    assert _LABEL_COLORS[4] == (1.0, 1.0, 0.0)   # pankreas: sarı
+    assert _LABEL_COLORS[6] == (1.0, 0.0, 1.0)   # mide: mor
+    assert _LABEL_COLORS[8][0] == 1.0 and _LABEL_COLORS[8][2] == 0.0  # turuncu
+
+
+def test_cloud_training_script_is_portable_linux_with_resume(tmp_path):
+    paths = _paths(tmp_path)
+    sp = generate_cloud_training_script(paths, train_all_folds=False)
+    content = open(sp, encoding="utf-8").read()
+    assert 'BASE_DIR="$(cd "$(dirname' in content
+    assert ":\\" not in content          # Windows yolu gömülmemeli!
+    assert "--c" in content
+    assert 'FOLDS="${FOLDS:-0}"' in content
 

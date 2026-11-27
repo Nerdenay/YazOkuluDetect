@@ -81,7 +81,7 @@ Uygulama açıldığında sol üstte **"Python API: Bağlı (http://127.0.0.1:80
 
 2. **Görüntü Ön İşleme (Preprocessing):**
    * **"1. DICOM Ön İşleme"** butonuna tıklayın.
-   * Sunucu DICOM serisini NIfTI (`.nii.gz`) formatına dönüştürecek (klasörde birden fazla seri varsa DICOM başlığına göre uygun batın serisini seçer), **ham HU değerlerini koruyacak** ve $1.0\text{ mm}^3$ izotropik çözünürlüğe yeniden örnekleyecektir (HU penceresi yalnızca görselleştirmede uygulanır).
+   * Sunucu DICOM serisini ham HU korumalı `int16` NIfTI (`.nii.gz`) formatına dönüştürecektir (klasörde birden fazla seri varsa DICOM başlığı ve kesit anatomisine göre uygun batın serisini seçer). Eğitimle %100 uyum için varsayılan olarak doğal BT çözünürlüğü korunur (HU penceresi yalnızca görselleştirmede uygulanır).
 
 3. **AI Segmentasyon (Lezyon Tespiti):**
    * Model yoksa **\"2. AI Segmentasyon\"** 503 hatası verir (sahte sonuç üretilmez). Test için `/predict-mock` kullanılır.
@@ -111,7 +111,9 @@ Kod yapısını incelemek isteyenler için ana modüller ve işlevleri:
 | **`visualizer.py`** | Aksiyel 2D kesit, lezyon renklendirme ve 4D yan yana (side-by-side) karşılaştırma paneli üreticisi. |
 | **`report_generator.py`** | Deterministik sonuçları standart onkolojik radyoloji raporu formatına dönüştürür (Şablon veya Gemini LLM modu). |
 | **`pipeline.py`** | Tüm 6 adımı orkestre eden ana iş akışı motoru (`run_full_pipeline`). |
-| **`prepare_training_data.py`** | TotalSegmentator 7 abdominal organ + lezyon (Label 8) birleştirici, Toraks/Abdomen seri ayrımı ve RAM/Drive optimizasyonları. |
+| **`prepare_training_data.py`** | TotalSegmentator 7 abdominal organ (`--full_quality` 1.5 mm) + manuel lezyon (`Label 8`), varsayılan `strict_qc=True`, `itksnap_labels.txt`, `etiketleme_takip.csv`. |
+| **`finalize_dataset.py`** | Doktor etiketlemesi sonrası doğrulama (`uint8`, `0..8`, ITK-SNAP geometri, `bakilmadi` ayrımı), hasta-düzeyi split ve taşınabilir `run_cloud_training.sh`. |
+| **`evaluate_model.py`** | Ayrılmış test hastalarında Organ/Lezyon 3D Dice/IoU, lezyon Recall/Precision/FP-per-scan, SOD MAE ve RECIST 1.1 Kappa. |
 | **`prepare_nnunet_data.py`** | Herhangi bir NIfTI veri setini nnU-Net v2 formatına dönüştüren ve RunPod GPU eğitim script'ini üreten araç. |
 | **`main.py`** | Tüm modülleri dış dünyaya açan FastAPI REST API sunucusu. |
 | **`YazOkuluDetectUI/`** | C# WPF masaüstü arayüz projesi (`MainWindow.xaml` ve `MainWindow.xaml.cs`). |

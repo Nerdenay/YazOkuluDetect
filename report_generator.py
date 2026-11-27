@@ -226,7 +226,7 @@ HASTA VE TETKİK BİLGİLERİ:
   Hasta Adı Soyadı       : {patient_info.get('patient_name', 'Bilinmiyor')}
   Tetkik / Çekim Tarihi  : {patient_info.get('study_date', 'Bilinmiyor')}
   Rapor Tanzim Tarihi    : {datetime.now().strftime('%d.%m.%Y %H:%M')}
-  İnceleme Alanı         : Batın BT (analiz 1.0 mm izotropik yeniden örneklenmiş seride)
+  İnceleme Alanı         : Batın BT (doğal BT çözünürlüğünde ham HU analizi)
 
 KLİNİK ENDİKASYON VE YÖNTEM:
   Longitudinal kemoterapi / immünoterapi tedavi yanıtı takibi.

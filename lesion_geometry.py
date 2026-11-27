@@ -34,7 +34,8 @@ ORGAN_NAMES = {
     7: "aorta",
 }
 
-MIN_COMPONENT_VOXELS = 15
+MIN_COMPONENT_VOXELS = 15       # Geriye dönük sabit
+MIN_COMPONENT_VOLUME_MM3 = 15.0 # Fiziksel hacim eşiği (1 mm³'te 15 vx, 2.5 mm z'de ~10 vx)
 
 
 def max_axial_diameter(region_zyx: np.ndarray, spacing_xyz: Tuple[float, ...]) -> float:
@@ -70,10 +71,20 @@ def max_axial_diameter(region_zyx: np.ndarray, spacing_xyz: Tuple[float, ...]) -
 
 
 def assign_organ(region_zyx: np.ndarray, label_arr: np.ndarray, lesion_label_id: int,
-                 shell_voxels: int = 3) -> str:
-    """Lezyonun çevresindeki kabukta en sık görülen organ etiketini döndürür."""
-    dil = ndimage.binary_dilation(region_zyx, iterations=shell_voxels)
-    shell = dil & ~region_zyx
+                 shell_voxels: int = 3, spacing_xyz: Optional[Tuple[float, ...]] = None,
+                 shell_mm: float = 3.0) -> str:
+    """
+    Lezyonun çevresindeki kabukta en sık görülen organ etiketini döndürür.
+    spacing_xyz verilirse fiziksel mesafe (shell_mm) kullanılır; böylece 2.5 mm z-aralığında
+    z yönünde gereksiz yere 7.5 mm şişme olmaz.
+    """
+    if spacing_xyz is not None:
+        sampling = (float(spacing_xyz[2]), float(spacing_xyz[1]), float(spacing_xyz[0]))
+        dist = ndimage.distance_transform_edt(~region_zyx, sampling=sampling)
+        shell = (dist > 0.0) & (dist <= shell_mm)
+    else:
+        dil = ndimage.binary_dilation(region_zyx, iterations=shell_voxels)
+        shell = dil & ~region_zyx
     vals = label_arr[shell]
     vals = vals[(vals != lesion_label_id)]
     organ_vals = vals[vals > 0]
@@ -116,13 +127,14 @@ def extract_lesions(mask_img: sitk.Image, lesion_label_id: int = 8,
         sl = objects[cid - 1]
         if sl is None:
             continue
-        # Hız için bileşenin sınırlayıcı kutusu (+ organ kabuğu için pay) üzerinde çalış
-        pad = 4
-        box = tuple(slice(max(0, s.start - pad), min(dim, s.stop + pad))
-                    for s, dim in zip(sl, components.shape))
+        # Hız için bileşenin sınırlayıcı kutusu (+ 3 mm organ kabuğu için fiziksel pay)
+        pads = [max(2, int(np.ceil(3.5 / float(spacing[2 - i])))) for i in range(3)]
+        box = tuple(slice(max(0, s.start - p), min(dim, s.stop + p))
+                    for s, dim, p in zip(sl, components.shape, pads))
         region = components[box] == cid
         vcount = int(region.sum())
-        if vcount < MIN_COMPONENT_VOXELS:
+        vol_mm3 = vcount * voxel_vol
+        if vol_mm3 < MIN_COMPONENT_VOLUME_MM3:
             continue
 
         com = ndimage.center_of_mass(region)
@@ -135,10 +147,10 @@ def extract_lesions(mask_img: sitk.Image, lesion_label_id: int = 8,
         lesion = {
             "id": int(cid),
             "centroid_mm": [round(float(c), 2) for c in centroid],
-            "volume_mm3": round(vcount * voxel_vol, 2),
+            "volume_mm3": round(vol_mm3, 2),
             "diameter_mm": diameter,
             "z_extent_mm": round(float(len(z_idx) * spacing[2]), 2),
-            "organ": assign_organ(region, label_arr[box], lesion_label_id),
+            "organ": assign_organ(region, label_arr[box], lesion_label_id, spacing_xyz=spacing),
             "voxel_count": vcount,
             "is_measurable": diameter >= thr,
             "measurability_threshold_mm": thr,

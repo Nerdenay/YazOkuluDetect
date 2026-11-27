@@ -177,10 +177,12 @@ c:\Projects\YazOkuluDetect\
 │   ├── MainWindow.xaml         # Koyu modlu modern hekim kokpiti tasarımı
 │   ├── MainWindow.xaml.cs      # fo-dicom entegrasyonu, REST istemcisi ve durum kontrolü
 │   └── YazOkuluDetectUI.csproj # WPF proje ve bağımlılık tanımları
-├── series_selector.py          # DICOM BAŞLIĞINA dayalı seri seçici (kalınlık, açıklama, kernel, yönelim)
-├── dataset_qc.py               # Organ hacmi QC + doktor için ITK-SNAP'sız önizleme PNG'si
-├── tests/                      # pytest: RECIST, seri seçici, eşleştirme, veri hazırlama (python -m pytest tests)
-├── preprocess.py               # DICOM -> NIfTI (ham HU korunur), 1mm³ izotropik resampling
+├── series_selector.py          # DICOM BAŞLIĞINA + pencere + 2-kesit anatomiye dayalı seri seçici
+├── dataset_qc.py               # Organ hacmi QC + itksnap_labels.txt + 3 eksenli önizleme PNG
+├── finalize_dataset.py         # Doktor etiketlemesi sonrası doğrulama (uint8, geometri, takip CSV) & split
+├── evaluate_model.py           # Test setinde Organ/Lezyon Dice, Recall/Precision/FP, SOD MAE & RECIST Kappa
+├── tests/                      # pytest: RECIST, seri seçici, veri hazırlama, finalize, değerlendirme
+├── preprocess.py               # DICOM -> ham HU int16 NIfTI (eğitimle uyumlu doğal BT çözünürlüğü)
 ├── inference.py                # 3D nnU-Net v2 çıkarım motoru & Güvenli Mock modu
 ├── radiomics_module.py         # 3D Küresellik, GLCM Entropi ve HU doku sınıflandırma motoru
 ├── matching_engine.py          # SimpleITK B-Spline Deformable Registration & Hungarian Lezyon Eşleme
@@ -250,22 +252,33 @@ dotnet run --project YazOkuluDetectUI\YazOkuluDetectUI.csproj
 
 ---
 
-## 🧪 Eğitim Verisi Hazırlama (Colab) ve Seri Seçimi
+## 🧪 Eğitim Verisi Hazırlama, Etiketleme, Finalize ve Değerlendirme
 
-PACS dışa aktarımlarında klasör adları anonim hash'tir; bu yüzden seri **DICOM başlıklarından** seçilir
-(batın için hedef 2.5 mm, yumuşak doku kernel'i; kemik/akciğer/MPR/koronal/scout elenir).
+PACS dışa aktarımlarında klasör adları anonim hash'tir; bu yüzden seri **DICOM başlıklarından** (`SliceThickness`, `WindowCenter/Width`, `ConvolutionKernel`, açıklama) ve **2-kesit HU anatomi kontrolünden** seçilir.
 
 ```bash
 # 1) Dosya üretmeden hangi serinin seçileceğini ve nedenini gör (series_selection_report.csv yazar)
-python prepare_training_data.py --dicom_root "<dicom>" --output_dir "<cikti>" --list_series
+python prepare_training_data.py --dicom_root "<dicom>" --output_dir "<cikti>" --preferred_region abdomen --list_series
 
-# 2) Çalıştır (QC başarısız olursa en fazla 2 aday seri denenir)
-python prepare_training_data.py --dicom_root "<dicom>" --output_dir "<cikti>" --preferred_region abdomen --include_unlabeled
+# 2) Doktor etiketlemesi için 1.5 mm tam kalite organ maskeleri + itksnap_labels.txt + etiketleme_takip.csv üret
+#    (Varsayılan strict_qc=True: böbrek/karaciğer QC'den kalan toraks serileri eğitime ALINMAZ, sadece qc_previews/'e çizilir)
+python prepare_training_data.py --dicom_root "<dicom>" --output_dir "<cikti>" --preferred_region abdomen --full_quality --include_unlabeled --test_fraction 0
+
+# 3) Doktor ITK-SNAP'te Label 8 ('lesion', Turuncu) çizip etiketleme_takip.csv'yi güncelledikten sonra:
+python finalize_dataset.py --output_dir "<cikti>" --test_fraction 0.2
+
+# 4) Bulut GPU'da eğitim (RunPod / Vast.ai / Colab Pro — kesintide otomatik --c resume):
+cd "<cikti>"
+./run_cloud_training.sh                     # Önce Fold 0
+FOLDS="0 1 2 3 4" ./run_cloud_training.sh   # Sonuç iyiyse 5-Fold tam eğitim
+
+# 5) Ayrılmış test hastalarında (labelsTs vs tahminler) segmentasyon + RECIST 1.1 değerlendirmesi:
+python evaluate_model.py --gt_dir "<cikti>/nnUNet_raw/Dataset001_AbdominalTumor/labelsTs" --pred_dir "<tahmin_klasoru>"
 ```
 
-- Çıktılar: `series_manifest.json` (vaka → kaynak seri), `qc_report.csv`, `qc_previews/*.png`.
-- Seçici sürümü değişince veya manifest'te kaynağı doğrulanamayan eski vakalar **otomatik yeniden üretilir** (`--trust_existing` ile kapatılır).
-- Yanlış seçilen vaka için `--series_override ornek.json` (`{"hasta_005_t1": "/yol/seri_klasoru"}`). `--strict_qc` QC'yi geçemeyenleri veri setine almaz.
+- **Çıktılar:** `itksnap_labels.txt`, `etiketleme_takip.csv`, `patient_id_map.json`, `series_manifest.json`, `qc_report.csv`, `qc_previews/*.png`.
+- **Veri kaybı koruması:** Bayat veya `QC_UYARI` vakaları silinmez, `stale_backup_*/` altına yedeklenir; içinde doktorun çizdiği `Label 8` varsa `recovered_lesions/` içine kurtarılır. Çok etiketli manuel dosyalardan yalnızca `== 8` okunur.
+- **Eğitim–Çıkarım uyumu:** Hem eğitim hem canlı çıkarım (`pipeline.py`, `main.py`) ham HU `int16` doğal BT çözünürlüğünde çalışır (çift interpolasyon yapılmaz).
 - Eğitilmiş model için `models/` altına `nnUNet_results` içindeki trainer klasörünün **tamamı** konur (`plans.json`, `dataset.json`, `fold_X/checkpoint_final.pth`); tek başına `.pth` yeterli değildir.
 
 ---
