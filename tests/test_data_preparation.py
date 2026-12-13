@@ -228,4 +228,13 @@ def test_cloud_training_script_is_portable_linux_with_resume(tmp_path):
     assert ":\\" not in content          # Windows yolu gömülmemeli!
     assert "--c" in content
     assert 'FOLDS="${FOLDS:-0}"' in content
+    assert "nnUNetPlans.json" in content  # ön işleme resume atlaması
+    assert "checkpoint_final.pth" in content  # bitmiş fold atlaması
+
+
+def test_patient_key_keeps_non_t_timepoints_together():
+    from prepare_nnunet_data import _patient_key
+    assert _patient_key("hasta_012_t0") == "hasta_012"
+    assert _patient_key("hasta_012_20240115") == "hasta_012"
+    assert _patient_key("hasta_012_bt_2024") == "hasta_012"
 

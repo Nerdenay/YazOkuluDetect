@@ -580,19 +580,20 @@ def _is_cached_qc_rejection(case_id, item, manifest, images_tr, labels_tr, max_a
 
 
 def _make_ts_input(nifti_out: str, tmp_dir: Path, tag: str):
-    """>520 kesitte RAM koruması için z'yi 2 kat seyrelterek TS girdisi üretir."""
+    """>520 kesitte RAM koruması için z'yi 2 kat seyrelterek int16 TS girdisi üretir."""
     try:
-        full_nii = nib.load(nifti_out)
-        orig_shape = full_nii.shape
-        if orig_shape[2] > 520:
-            print(f"    [RAM Koruması] 🛡️ Kesit sayısı yüksek ({orig_shape[2]}). TotalSegmentator için z seyreltiliyor...")
-            # dataobj dilimlemesi tüm hacmi float64 olarak RAM'e açmaz (~8x daha az bellek)
-            throttled_data = np.asarray(full_nii.dataobj[:, :, ::2], dtype=np.int16)
-            new_affine = full_nii.affine.copy()
-            new_affine[:3, 2] *= 2.0  # Z spacing'i 2 katına çıkar
+        reader = sitk.ImageFileReader()
+        reader.SetFileName(nifti_out)
+        reader.ReadImageInformation()
+        nz = int(reader.GetSize()[2])
+        if nz > 520:
+            print(f"    [RAM Koruması] 🛡️ Kesit sayısı yüksek ({nz}). TotalSegmentator için z seyreltiliyor...")
+            img = sitk.ReadImage(nifti_out)
+            # SimpleITK dilimlemesi int16 tipini, origin/direction ve 2x Z spacing'i otomatik korur
+            throttled = img[:, :, ::2]
             tmp_path = str(tmp_dir / f"{tag}_throttled.nii.gz")
-            nib.save(nib.Nifti1Image(throttled_data, new_affine), tmp_path)
-            del throttled_data
+            sitk.WriteImage(throttled, tmp_path)
+            del img, throttled
             force_ram_cleanup()
             return tmp_path, tmp_path
     except Exception as throttle_err:
@@ -623,6 +624,7 @@ def _attempt_series(case_id, cand, dirs, fast_mode, manual_lesions_dir, item) ->
     # 1. DICOM → NIfTI
     try:
         if os.path.exists(nifti_out) and os.path.getsize(nifti_out) > 1000:
+            ensure_int16_ct_file(nifti_out)
             print("    [1/4] ✅ NIfTI dönüşümü OK (yerel SSD önbellek)")
         else:
             t_dcm = datetime.now()
@@ -824,11 +826,13 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
     backup_root = output_path / f"stale_backup_{start_time.strftime('%Y%m%d_%H%M%S')}"
     results = []
 
+    drive_disconnected = False
     for idx, item in enumerate(series_list, 1):
         case_id = item["case_id"]
 
         # Drive FUSE kontrolü: Hedef Drive ise ve bağlantı kopmuşsa durdur
         if not is_drive_connected(str(output_path)):
+            drive_disconnected = True
             print("\n🚨 KRİTİK HATA: Google Drive FUSE bağlantısı koptu!")
             print("   İşlem veri kaybını önlemek için güvenle durduruldu.")
             print("   Lütfen Drive'ı yeniden bağlayıp scripti tekrar çalıştırın.\n")
@@ -1004,6 +1008,24 @@ def process_all_patients(dicom_root: str, output_dir: str, manual_lesions_dir: s
     # dataset.json Üretimi
     if is_drive_connected(str(output_path)):
         ok_cases = [r["id"] for r in results if r["status"] in ["OK", "QC_UYARI", "TAMAMLANDI"]]
+        ok_set = set(ok_cases)
+
+        # Tüm tarama kesintisiz bittiyse imagesTr/labelsTr içinde kalmış eski artık (orphan)
+        # dosyaları silmeden backup/_orphans altına taşı; böylece nnU-Net dataset.json sayısı şaşmaz.
+        if not drive_disconnected:
+            existing_ids = set(
+                f[:-len("_0000.nii.gz")] for f in os.listdir(images_tr) if f.endswith("_0000.nii.gz")
+            ) | set(
+                f[:-len(".nii.gz")] for f in os.listdir(labels_tr) if f.endswith(".nii.gz")
+            )
+            orphans = sorted(existing_ids - ok_set)
+            if orphans:
+                print(f"[INFO] {len(orphans)} eski artık dosya yedeklenip temizleniyor: {orphans}")
+                for oid in orphans:
+                    binfo = _backup_case_outputs(images_tr, labels_tr, oid, backup_root / "_orphans")
+                    if binfo["has_lesion"]:
+                        print(f"    [UYARI] ⚠️ Artık vaka {oid} içinde Label 8 vardı; kurtarıldı.")
+
         # Hasta düzeyinde test ayrımı + çapraz doğrulama katları (aynı hastanın t0/t1
         # serileri asla eğitim ve doğrulama/test arasında bölünmez)
         split_info = make_patient_level_splits(

@@ -51,6 +51,15 @@ LABELS_DICT = {
 TINY_LESION_VOXELS = 10
 
 
+_TR_DURUM = str.maketrans("İIıĞğÜüŞşÖöÇç", "iiigguussoocc")
+
+
+def _norm_durum(val: Any) -> str:
+    """Türkçe büyük/küçük harf farkını ('TEMİZ' -> 'temiz', 'BAKILMADI' -> 'bakilmadi') giderir."""
+    s = str(val or "").strip().translate(_TR_DURUM).lower()
+    return s.replace("\u0307", "")
+
+
 def _load_tracker(tracker_path: Optional[Path]) -> Dict[str, Dict[str, str]]:
     if not tracker_path or not tracker_path.is_file():
         return {}
@@ -60,7 +69,7 @@ def _load_tracker(tracker_path: Optional[Path]) -> Dict[str, Dict[str, str]]:
             cid = (row.get("case_id") or "").strip()
             if cid:
                 rows[cid] = {
-                    "durum": (row.get("durum") or "").strip().lower(),
+                    "durum": _norm_durum(row.get("durum")),
                     "notlar": (row.get("notlar") or "").strip(),
                 }
     return rows
@@ -168,9 +177,23 @@ def finalize_for_training(output_dir: str, dataset_id: int = 1, dataset_name: st
     tracker_path = Path(tracker_csv) if tracker_csv else (base / "etiketleme_takip.csv")
     tracker = _load_tracker(tracker_path)
 
-    case_ids = sorted(
-        f[:-len("_0000.nii.gz")] for f in os.listdir(images_tr) if f.endswith("_0000.nii.gz")
-    )
+    # dry_run'da önceki bölme geri alınmadığı için imagesTs/labelsTs de salt-okunur taranır
+    pairs_to_scan: List[Tuple[str, Path, Path]] = []
+    seen_cids = set()
+    scan_roots = [(images_tr, labels_tr)]
+    if dry_run:
+        images_ts = Path(nnunet_paths["imagesTs"])
+        labels_ts = Path(nnunet_paths["dataset_dir"]) / "labelsTs"
+        if images_ts.is_dir():
+            scan_roots.append((images_ts, labels_ts))
+    for idir, ldir in scan_roots:
+        for f in sorted(os.listdir(idir)):
+            if f.endswith("_0000.nii.gz"):
+                cid = f[:-len("_0000.nii.gz")]
+                if cid not in seen_cids:
+                    seen_cids.add(cid)
+                    pairs_to_scan.append((cid, idir / f, ldir / f"{cid}.nii.gz"))
+    case_ids = [cid for cid, _, _ in pairs_to_scan]
 
     included: List[str] = []
     excluded: List[Dict[str, Any]] = []
@@ -179,9 +202,7 @@ def finalize_for_training(output_dir: str, dataset_id: int = 1, dataset_name: st
     clean_cases = 0
     case_reports: Dict[str, Any] = {}
 
-    for cid in case_ids:
-        img_p = images_tr / f"{cid}_0000.nii.gz"
-        lbl_p = labels_tr / f"{cid}.nii.gz"
+    for cid, img_p, lbl_p in pairs_to_scan:
         check = _check_and_normalize_pair(img_p, lbl_p, dry_run=dry_run)
         t_row = tracker.get(cid, {})
         durum = t_row.get("durum", "")

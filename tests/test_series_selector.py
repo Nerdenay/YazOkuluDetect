@@ -80,6 +80,7 @@ def test_detect_timepoint():
     assert detect_timepoint(["hasta_t1"]) == "t1"
     assert detect_timepoint(["Abdomen_t1_ct0"]) == "t1"   # ct0 içindeki t0 eşleşmemeli!
     assert detect_timepoint(["BT_2024"]) == "bt_2024"     # bt2024 içindeki t2 eşleşmemeli!
+    assert detect_timepoint(["1. Çekim 2024"]) == "1_cekim_2024"  # dosya adı güvenli ASCII
     assert detect_timepoint(["foo"]) == "foo"
 
 
@@ -145,4 +146,62 @@ def test_pixel_anatomy_distinguishes_thorax_from_abdomen_without_headers(tmp_pat
     assert os.path.basename(ranked[0]["path"]) == "00004D83"
     assert ranked[0]["lung_fraction"] < 0.10
     assert ranked[1]["lung_fraction"] > 0.30
+
+
+def test_unsorted_sectra_hex_filenames_and_mixed_scout_handled_safely(tmp_path):
+    """Sectra rastgele hex adlar + üst kesitlerde akciğer (torakoabdominal) + index 0 scout koruması."""
+    import numpy as np
+    from pydicom.dataset import FileDataset, FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, CTImageStorage, generate_uid
+
+    folder = tmp_path / "0000ABCD"
+    folder.mkdir()
+    uid_ct = generate_uid()
+    yy, xx = np.ogrid[:256, :256]
+    torso = ((yy - 128) ** 2 + (xx - 128) ** 2) <= 90 ** 2
+    abd_hu = np.full((256, 256), -1000, dtype=np.int16)
+    abd_hu[torso] = 50
+    lung_hu = abd_hu.copy()
+    lung_hu[(((yy - 128) ** 2 + (xx - 96) ** 2) <= 44 ** 2) |
+            (((yy - 128) ** 2 + (xx - 160) ** 2) <= 44 ** 2)] = -750
+
+    # İlk dosya alfabetik olarak "0000_SCOUT" (LOCALIZER) ama kalan 20 dosya aksiyel CT!
+    def save(fname, z_mm, hu, itype):
+        meta = FileMetaDataset()
+        meta.MediaStorageSOPClassUID = CTImageStorage
+        meta.MediaStorageSOPInstanceUID = generate_uid()
+        meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        p = str(folder / fname)
+        ds = FileDataset(p, {}, file_meta=meta, preamble=b"\0" * 128)
+        ds.Modality = "CT"
+        ds.SliceThickness = 2.5
+        ds.Rows, ds.Columns = 256, 256
+        ds.BitsAllocated = 16
+        ds.BitsStored = 16
+        ds.HighBit = 15
+        ds.PixelRepresentation = 1
+        ds.SamplesPerPixel = 1
+        ds.PhotometricInterpretation = "MONOCHROME2"
+        ds.RescaleSlope = 1
+        ds.RescaleIntercept = 0
+        ds.PixelSpacing = [1.0, 1.0]
+        ds.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+        ds.ImagePositionPatient = [0.0, 0.0, float(z_mm)]
+        ds.SeriesInstanceUID = uid_ct
+        ds.ImageType = itype
+        ds.PixelData = hu.tobytes()
+        ds.save_as(p, enforce_file_format=True)
+
+    save("0000_SCOUT", 999.0, abd_hu, ["ORIGINAL", "PRIMARY", "LOCALIZER"])
+    # 20 kesit: alt 14 kesit batın (z=0..32.5), üst 6 kesit akciğer (z=35..47.5);
+    # dosya adlarını kasten karıştır (akciğer kesitleri alfabetik ortada olsun!)
+    hex_names = [f"EE{(i * 7 + 3) % 20:02X}A1" for i in range(20)]
+    for i, fn in enumerate(hex_names):
+        hu = abd_hu if i < 14 else lung_hu
+        save(fn, i * 2.5, hu, ["ORIGINAL", "PRIMARY", "AXIAL"])
+
+    ranked = rank_series(find_candidate_dirs(str(tmp_path)), preferred_region="abdomen")
+    assert len(ranked) == 1
+    assert ranked[0]["score"] > 0          # scout nedeniyle -1e6 elenmemeli!
+    assert ranked[0]["lung_fraction"] < 0.15  # fiziksel Z sıralaması alt batını bulmalı!
 

@@ -52,9 +52,9 @@ def test_finalize_normalizes_itksnap_filters_unreviewed_and_splits(tmp_path):
         w = csv.DictWriter(f, fieldnames=["case_id", "durum", "notlar"])
         w.writeheader()
         w.writerow({"case_id": "hasta_001_t0", "durum": "bakilmadi", "notlar": ""})  # L8 var -> yine de alınır!
-        w.writerow({"case_id": "hasta_002_t0", "durum": "temiz", "notlar": "remisyon"})
-        w.writerow({"case_id": "hasta_003_t0", "durum": "bakilmadi", "notlar": ""})
-        w.writerow({"case_id": "hasta_004_t0", "durum": "lezyonlu", "notlar": ""})
+        w.writerow({"case_id": "hasta_002_t0", "durum": "TEMİZ", "notlar": "remisyon"})  # Türkçe büyük İ!
+        w.writerow({"case_id": "hasta_003_t0", "durum": "BAKILMADI", "notlar": ""})
+        w.writerow({"case_id": "hasta_004_t0", "durum": "LEZYONLU", "notlar": ""})
 
     rep = finalize_for_training(str(tmp_path), test_fraction=0.0, n_folds=2)
     assert rep["included_total"] == 2

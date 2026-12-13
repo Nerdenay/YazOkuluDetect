@@ -162,24 +162,32 @@ echo "BASE_DIR            : $BASE_DIR"
 echo "DATASET_ID / CONFIG : $DATASET_ID / $CONFIG ($TRAINER)"
 echo "FOLDS               : $FOLDS"
 
-# 1. Otomatik Planlama ve Ön İşleme (Fingerprint & Preprocessing)
-echo "--> Adım 1: Planlama & Preprocessing (Dataset $(printf '%03d' "$DATASET_ID"))..."
-nnUNetv2_plan_and_preprocess -d "$DATASET_ID" --verify_dataset_integrity
-
-# Hasta düzeyinde katlar: aynı hastanın t0/t1 serileri asla train/val arasında bölünmez
+# 1. Otomatik Planlama ve Ön İşleme (Daha önce tamamlandıysa tekrar koşmaz; FORCE_PREPROCESS=1 zorlar)
 DS_DIR=$(ls -d "$nnUNet_raw"/Dataset$(printf '%03d' "$DATASET_ID")_* | head -n 1)
 DS_NAME=$(basename "$DS_DIR")
+if [ "${{FORCE_PREPROCESS:-0}}" = "1" ] || [ ! -f "$nnUNet_preprocessed/$DS_NAME/nnUNetPlans.json" ]; then
+  echo "--> Adım 1: Planlama & Preprocessing (Dataset $(printf '%03d' "$DATASET_ID"))..."
+  nnUNetv2_plan_and_preprocess -d "$DATASET_ID" --verify_dataset_integrity
+else
+  echo "--> Adım 1 [RESUME]: nnUNetPlans.json zaten mevcut, ön işleme atlanıyor (FORCE_PREPROCESS=1 ile yenilenir)."
+fi
+
+# Hasta düzeyinde katlar: aynı hastanın t0/t1 serileri asla train/val arasında bölünmez
 if [ -f "$nnUNet_raw/$DS_NAME/splits_final.json" ]; then
   cp "$nnUNet_raw/$DS_NAME/splits_final.json" "$nnUNet_preprocessed/$DS_NAME/splits_final.json"
   echo "--> Hasta düzeyinde splits_final.json kopyalandı."
 fi
 
-# 2. 3D Full Resolution Eğitimi (Kesinti sonrası otomatik --c resume destekli)
+# 2. 3D Full Resolution Eğitimi (Tamamlanmış fold atlanır; yarıda kalan otomatik --c ile devam eder)
 MODEL_OUT="$nnUNet_results/$DS_NAME/${{TRAINER}}__nnUNetPlans__${{CONFIG}}"
 for FOLD in $FOLDS; do
+  if [ -f "$MODEL_OUT/fold_${{FOLD}}/checkpoint_final.pth" ]; then
+    echo "--> Adım 2 [SKIP]: Fold $FOLD zaten tamamlanmış (checkpoint_final.pth mevcut), atlanıyor."
+    continue
+  fi
   echo "--> Adım 2: Fold $FOLD eğitimi başlatılıyor..."
   RESUME_FLAG=""
-  if [ -f "$MODEL_OUT/fold_${{FOLD}}/checkpoint_latest.pth" ] && [ ! -f "$MODEL_OUT/fold_${{FOLD}}/checkpoint_final.pth" ]; then
+  if [ -f "$MODEL_OUT/fold_${{FOLD}}/checkpoint_latest.pth" ]; then
     echo "    [RESUME] checkpoint_latest.pth bulundu; --c ile devam ediliyor."
     RESUME_FLAG="--c"
   fi
@@ -198,8 +206,14 @@ echo "Canlı çıkarım için bu klasörün TAMAMINI (plans.json, dataset.json, 
 
 
 def _patient_key(case_id: str) -> str:
-    """'hasta_012_t1' -> 'hasta_012' (zaman noktası soneki atılır)."""
+    """
+    'hasta_012_t1' -> 'hasta_012', 'hasta_012_20240115' -> 'hasta_012'.
+    Zaman noktası soneki (t0/t1 veya tarih/klasör adı) atılarak aynı hastanın
+    tüm çekimlerinin train/val/test arasında bölünmesi engellenir.
+    """
     parts = case_id.split("_")
+    if len(parts) >= 3 and parts[1].isdigit():
+        return f"{parts[0]}_{parts[1]}"
     if len(parts) >= 3 and parts[-1].lower().startswith("t"):
         return "_".join(parts[:-1])
     return case_id

@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover
     pydicom = None
 
 # Seçici mantığı değiştiğinde artırın; eski çıktılar "bayat" sayılır ve yeniden üretilir.
-SELECTOR_VERSION = 4
+SELECTOR_VERSION = 5
 
 EXCLUDED_DIR_NAMES = {"REPORTS", "RA64", "RA32", "COMMON", "BIN"}
 EXCLUDED_FILE_NAMES = {"DICOMDIR", "REPORTS.TXT", "DESCRIPT.ION"}
@@ -129,12 +129,16 @@ def detect_timepoint(rel_parts: List[str]) -> str:
     Hastanın alt yolundan zaman noktasını (t0/t1/t2...) çıkarır.
     Yalnızca kelime sınırı ile ayrılmış etiketler eşleşir ('T0', 'Study T1', 'hasta_t1').
     'BT_2024' (t2) veya 'Abdomen_t1_ct0' (ct0 -> t0) gibi yanlış alt-dizgi eşleşmelerini önler.
+    Eşleşme yoksa dosya adında sorun çıkarmayacak temiz ASCII sonek üretir.
     """
     for p in rel_parts:
         m = _TP_WORD_RE.search(_norm(p))
         if m:
             return m.group(1)
-    return rel_parts[0].lower() if rel_parts else "t0"
+    if rel_parts:
+        clean = re.sub(r"[^a-z0-9_]+", "_", _norm(rel_parts[0])).strip("_")
+        return clean or "t0"
+    return "t0"
 
 
 # ── Başlık okuma ─────────────────────────────────────────────────────────────
@@ -164,6 +168,7 @@ def read_series_info(dirpath: str, n_sample: int = 3) -> Dict[str, Any]:
 
     idxs = sorted(set(int(i) for i in np.linspace(0, count - 1, min(n_sample, count)).round()))
     first = None
+    best_ds = None
     uids = set()
     zs: List[float] = []
     z_by_idx: List[Tuple[int, float]] = []
@@ -177,6 +182,15 @@ def read_series_info(dirpath: str, n_sample: int = 3) -> Dict[str, Any]:
             continue
         if first is None:
             first = ds
+        # Klasörde tek bir scout/localizer dosyası varsa tüm 200 kesitli seriyi bozmasın
+        if best_ds is None:
+            try:
+                it_cur = [str(x).upper() for x in getattr(ds, "ImageType", [])]
+            except Exception:  # noqa: BLE001
+                it_cur = []
+            is_loc = any("LOCALIZER" in t or "SCOUT" in t for t in it_cur)
+            if not is_loc and str(getattr(ds, "Modality", "") or "").upper() in ("", "CT"):
+                best_ds = ds
         uid = str(getattr(ds, "SeriesInstanceUID", "") or "")
         if uid:
             uids.add(uid)
@@ -188,10 +202,9 @@ def read_series_info(dirpath: str, n_sample: int = 3) -> Dict[str, Any]:
             z_by_idx.append((i, float(ipp[2])))
         except Exception:  # noqa: BLE001
             pass
-    if first is None:
+    ds = best_ds or first
+    if ds is None:
         return info
-
-    ds = first
     info["readable"] = True
     info["modality"] = str(getattr(ds, "Modality", "") or "")
     info["series_description"] = str(getattr(ds, "SeriesDescription", "") or "")
@@ -246,13 +259,61 @@ def read_series_info(dirpath: str, n_sample: int = 3) -> Dict[str, Any]:
     return info
 
 
+def _read_slice_hu(filepath: str) -> Tuple[Optional[np.ndarray], Optional[float]]:
+    """
+    Tek bir DICOM kesitini HU 2D dizisi ve fiziksel Z konumu (mm) olarak okur.
+    Önce pydicom dener; JPEG2000/JPEG-LS gibi sıkıştırılmış PACS dosyalarında pydicom
+    çözemezse dahili GDCM içeren SimpleITK'ye otomatik düşer.
+    """
+    z_pos = None
+    try:
+        ds = pydicom.dcmread(filepath, force=True)
+        try:
+            z_pos = float(ds.ImagePositionPatient[2])
+        except Exception:  # noqa: BLE001
+            z_pos = None
+        if "PixelData" not in ds:
+            return None, z_pos
+        try:
+            arr = ds.pixel_array
+            if arr.ndim == 2 and min(arr.shape) >= 64:
+                slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
+                intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
+                step = max(1, arr.shape[0] // 128)
+                return arr[::step, ::step].astype(np.float32) * slope + intercept, z_pos
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Fallback: SimpleITK (dahili GDCM ile sıkıştırılmış PACS DICOM'larını doğrudan HU okur)
+    try:
+        import SimpleITK as sitk
+        img = sitk.ReadImage(filepath)
+        arr = sitk.GetArrayViewFromImage(img)
+        if arr.ndim == 3:
+            arr = arr[0]
+        if arr.ndim != 2 or min(arr.shape) < 64:
+            return None, z_pos
+        if z_pos is None and img.GetDimension() >= 3:
+            z_pos = float(img.GetOrigin()[2])
+        step = max(1, arr.shape[0] // 128)
+        return arr[::step, ::step].astype(np.float32), z_pos
+    except Exception:  # noqa: BLE001
+        return None, z_pos
+
+
 def _sample_anatomy_hu(dirpath: str, z_order_asc: Optional[bool] = None
                        ) -> Tuple[Optional[float], Optional[float]]:
     """
-    Hızlı 2-kesit anatomi kontrolü (yalnızca gövdenin kaudal-orta %35 ve %50 kesitleri):
-    PACS başlıkları boş/yanıltıcı olsa bile toraks-only taramayı (orta kesitler akciğer
-    havasıyla dolu) batın/torakoabdominal taramadan (orta kesitler solid karın dokusu) ayırır.
-    PixelData yoksa veya sıkıştırma çözülemezse (None, None) döner.
+    Hızlı 5-kesit anatomi kontrolü (fiziksel Z konumuna göre sıralı):
+    Sectra PACS klasörlerinde dosya adları rastgele hex hash olduğundan alfabetik sıra
+    fiziksel Z sırasıyla eşleşmeyebilir! 5 kesit örneklenip gerçek ImagePositionPatient[2]
+    değerine göre inferiordan (ayak) süperiora (baş) sıralanır; alt/orta 3 kesitin medyanı
+    kullanılır. Böylece:
+      - Toraks-only taramada alt/orta kesitler de akciğer doludur (lung >= 25% -> elenir).
+      - Batın veya Torako-Abdominal taramada alt/orta kesitler karındır (lung < 15% -> korunur).
+    PixelData yoksa (None, None) döner.
     """
     if pydicom is None:
         return None, None
@@ -266,23 +327,16 @@ def _sample_anatomy_hu(dirpath: str, z_order_asc: Optional[bool] = None
     if n < 5:
         return None, None
 
-    # Fiziksel olarak inferiordan (ayak) %35 ve %50 konumları
-    fracs = (0.35, 0.50) if z_order_asc is not False else (0.65, 0.50)
-    idxs = sorted({min(n - 1, max(0, int(round(f * (n - 1))))) for f in fracs})
+    # 5 dengeli örnek (hex adlar karışık olsa bile hacmin tamamını temsil eder)
+    idxs = sorted({min(n - 1, max(0, int(round(f * (n - 1))))) for f in (0.10, 0.30, 0.50, 0.70, 0.90)})
 
-    lung_vals, soft_vals = [], []
-    for i in idxs:
+    samples: List[Tuple[float, float, float]] = []  # (z_or_idx, lung_frac, soft_frac)
+    has_z = False
+    for order_k, i in enumerate(idxs):
+        hu, z_pos = _read_slice_hu(os.path.join(dirpath, names[i]))
+        if hu is None:
+            continue
         try:
-            ds = pydicom.dcmread(os.path.join(dirpath, names[i]), force=True)
-            if "PixelData" not in ds:
-                continue
-            arr = ds.pixel_array
-            if arr.ndim != 2 or min(arr.shape) < 64:
-                continue
-            slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
-            intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
-            step = max(1, arr.shape[0] // 128)
-            hu = arr[::step, ::step].astype(np.float32) * slope + intercept
             wall = ndimage.binary_closing(hu > -300.0, iterations=2)
             body = ndimage.binary_fill_holes(wall)
             labeled, n_comp = ndimage.label(body)
@@ -290,17 +344,32 @@ def _sample_anatomy_hu(dirpath: str, z_order_asc: Optional[bool] = None
                 continue
             sizes = ndimage.sum(body, labeled, range(1, n_comp + 1))
             main_body = labeled == (int(np.argmax(sizes)) + 1)
-            area = int(main_body.sum())
-            if area < 150:
+            if int(main_body.sum()) < 150:
                 continue
             vals = hu[main_body]
-            lung_vals.append(float(np.mean((vals >= -950.0) & (vals <= -350.0))))
-            soft_vals.append(float(np.mean((vals >= -150.0) & (vals <= 300.0))))
+            lf = float(np.mean((vals >= -950.0) & (vals <= -350.0)))
+            sf = float(np.mean((vals >= -150.0) & (vals <= 300.0)))
+            if z_pos is not None:
+                has_z = True
+                samples.append((z_pos, lf, sf))
+            else:
+                samples.append((float(order_k), lf, sf))
         except Exception:  # noqa: BLE001
             continue
-    if not lung_vals:
+
+    if not samples:
         return None, None
-    return round(float(np.mean(lung_vals)), 3), round(float(np.mean(soft_vals)), 3)
+    if has_z and len(samples) >= 3:
+        # Fiziksel Z artan (inferior -> superior) sırala; alt/kaudal yarıdaki 3 kesitin medyanı
+        # (torako-abdominal taramada üst akciğer kesitleri batını bozmasın; toraks-only yine yüksek çıkar)
+        samples.sort(key=lambda t: t[0])
+        caudal = samples[:max(2, (len(samples) + 1) // 2)]
+        lung_med = float(np.median([s[1] for s in caudal]))
+        soft_med = float(np.median([s[2] for s in caudal]))
+    else:
+        lung_med = float(np.median([s[1] for s in samples]))
+        soft_med = float(np.median([s[2] for s in samples]))
+    return round(lung_med, 3), round(soft_med, 3)
 
 
 def _window_class(wc: Optional[float], ww: Optional[float]) -> str:

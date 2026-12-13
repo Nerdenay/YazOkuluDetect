@@ -237,6 +237,29 @@ def test_full_quality_upgrades_fast_manifest_and_thorax_raises(tmp_path, monkeyp
         ptd.process_all_patients(str(root), str(out), preferred_region="thorax")
 
 
+def test_orphan_files_are_backed_up_not_left_in_images_tr(tmp_path, monkeypatch):
+    """Eski çalıştırmadan kalma artık (orphan) dosyalar yedeklenip temizlenir; dataset.json şaşmaz."""
+    root = tmp_path / "dicom"
+    base = root / "HASTA" / "T0" / "DICOM" / "0000B262"
+    write_fake_series(str(base / "GOOD"), n_files=30, thickness=2.5, kernel="B31f")
+    monkeypatch.setattr(ptd, "convert_dicom_to_nifti", _fake_convert([]))
+    monkeypatch.setattr(ptd, "run_totalsegmentator", _fake_totalseg)
+    out = tmp_path / "out"
+    raw = out / "nnUNet_raw" / "Dataset001_AbdominalTumor"
+    (raw / "imagesTr").mkdir(parents=True)
+    (raw / "labelsTr").mkdir(parents=True)
+    # Artık dosya (artık series_list içinde yok)
+    sitk.WriteImage(sitk.GetImageFromArray(np.zeros((10, 10, 10), np.int16)),
+                    str(raw / "imagesTr" / "hasta_999_eski_0000.nii.gz"))
+    write_label(raw / "labelsTr" / "hasta_999_eski.nii.gz", np.zeros((10, 10, 10), np.uint8))
+
+    ptd.process_all_patients(str(root), str(out), include_unlabeled=True)
+    assert not (raw / "imagesTr" / "hasta_999_eski_0000.nii.gz").exists()
+    orphans = list(out.glob("stale_backup_*/_orphans/hasta_999_eski/hasta_999_eski.nii.gz"))
+    assert len(orphans) == 1
+    assert json.load(open(raw / "dataset.json", encoding="utf-8"))["numTraining"] == 1
+
+
 def test_unlabeled_cases_are_excluded_by_default(tmp_path, monkeypatch):
     root = tmp_path / "dicom"
     base = root / "HASTA" / "T0" / "DICOM" / "0000B262"
